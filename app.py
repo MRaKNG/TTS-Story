@@ -163,6 +163,12 @@ from src.engines.openai_tts_engine import (
     is_official_openai_tts,
     openai_tts_presets,
 )
+from src.review_regeneration import (
+    FISH_REVIEW_MAX_PARALLEL, append_regeneration_tasks, build_regeneration_tasks,
+    fish_review_workers, load_regeneration_tasks, reserve_regeneration_tasks,
+    normalize_voice_payload as _normalize_voice_payload,
+    validate_review_emotion_strength as _validate_review_emotion_strength,
+)
 from src.engines.fish_audio_engine import (
     DEFAULT_FISH_AUDIO_BASE_URL, FISH_AUDIO_DEFAULTS, FISH_OPENROUTER_BASE_URL, FishAudioEngine, FishAudioError,
     FishAudioLimit, fish_audio_root, validate_fish_audio_model,
@@ -1530,7 +1536,6 @@ voice_transcript_generator = VoiceTranscriptGenerator(device="cpu")
 # Use max_workers=1 to prevent parallel GPU inference which causes contention
 # and "badcase" retry loops with VoxCPM and other GPU-based engines
 chunk_regen_executor = ThreadPoolExecutor(max_workers=1)
-FISH_REVIEW_MAX_PARALLEL = 5
 fish_chunk_regen_executor = ThreadPoolExecutor(max_workers=FISH_REVIEW_MAX_PARALLEL, thread_name_prefix="fish-review")
 chunk_regen_controls = {}
 qwen3_voice_design_model = None
@@ -1697,23 +1702,6 @@ def _voice_label_from_assignment(assignment: Optional[Dict[str, Any]]) -> Option
         filename = Path(prompt).name if "/" in prompt or "\\" in prompt else prompt
         return filename.replace('.wav', '') if filename.endswith('.wav') else filename
     return None
-
-
-def _normalize_voice_payload(raw_payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if not isinstance(raw_payload, dict):
-        return None
-    cleaned = {}
-    for key, value in raw_payload.items():
-        if value is None:
-            continue
-        if isinstance(value, str):
-            trimmed = value.strip()
-            if not trimmed:
-                continue
-            cleaned[key] = trimmed
-            continue
-        cleaned[key] = value
-    return cleaned or None
 
 
 def _normalize_speaker_key(speaker: Optional[str]) -> str:
@@ -2129,7 +2117,7 @@ def _perform_chunk_regeneration(
             if not generated_files:
                 raise RuntimeError("TTS engine did not return any audio for the chunk.")
             temp_file = Path(generated_files[0])
-        target_path = job_dir / relative_file
+        target_path = _safe_job_file(job_dir, relative_file)
         target_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Extract leading/trailing silence from voice assignment
@@ -2145,14 +2133,10 @@ def _perform_chunk_regeneration(
             leading_ms=leading_silence_ms,
             trailing_ms=trailing_silence_ms,
         )
-        from src.library_audio_effects import original_review_audio, write_review_fx
+        from src.library_audio_effects import write_review_fx
 
-        review_fx = chunk.get("review_fx") or {}
-        if review_fx or original_review_audio(target_path).is_file():
-            duration_seconds = write_review_fx(target_path, review_fx, replacement=temp_with_silence)
-        else:
-            shutil.move(str(temp_with_silence), str(target_path))
-            duration_seconds = None
+        # Stage on the destination volume even when the OS temp folder is on another drive.
+        duration_seconds = write_review_fx(target_path, chunk.get("review_fx") or {}, replacement=temp_with_silence)
     finally:
         # Clean up temp directory - retry with longer delays on Windows
         for attempt in range(5):
@@ -2177,8 +2161,7 @@ def _perform_chunk_regeneration(
             if delivery_instruction is not None:
                 chunk["emotion"] = direction or None
             chunk["regenerated_at"] = datetime.now().isoformat()
-            if duration_seconds is not None:
-                chunk["duration_seconds"] = duration_seconds
+            chunk["duration_seconds"] = duration_seconds
             chunk["engine"] = engine_name
             if engine_name == "index_tts":
                 chunk["index_tts_emotion_strength"] = config_snapshot.get("index_tts_emotion_strength", 0.6)
@@ -2260,8 +2243,6 @@ def _load_chunks_metadata(job_dir: Path) -> List[Dict[str, Any]]:
 
 def _save_review_regeneration(job_id, job, tasks):
     if job.get("job_dir"):
-        from src.review_regeneration import append_regeneration_tasks
-
         append_regeneration_tasks(_job_dir_from_entry(job_id, job), tasks)
 
 
@@ -2274,28 +2255,12 @@ def _finish_review_regeneration(job_id, job, chunk_id, task, status, error=None)
 
 
 def _dispatch_review_regeneration(job_id):
-    work = []
     with queue_lock:
         job = jobs.get(job_id)
         control = chunk_regen_controls.get(job_id)
         if not job or not control or control.get("paused"):
             return
-        dispatched = control.setdefault("dispatched", {})
-        slots = {
-            True: control.get("fish_workers", 1) - sum(task["engine"] == "fish_audio" for task in dispatched.values()),
-            False: 1 - sum(task["engine"] != "fish_audio" for task in dispatched.values()),
-        }
-        for chunk_id, task in job.get("regen_tasks", {}).items():
-            if not any(count > 0 for count in slots.values()):
-                break
-            if task["status"] != "queued" or chunk_id in dispatched:
-                continue
-            fish = task["engine"] == "fish_audio"
-            if slots[fish] <= 0:
-                continue
-            slots[fish] -= 1
-            dispatched[chunk_id] = task
-            work.append((fish, chunk_id, task))
+        work = reserve_regeneration_tasks(job.get("regen_tasks", {}), control)
     for fish, chunk_id, task in work:
         executor = fish_chunk_regen_executor if fish else chunk_regen_executor
         executor.submit(lambda cid=chunk_id, request=task: _run_review_regeneration(job_id, cid, request))
@@ -2342,7 +2307,7 @@ def _run_review_regeneration(job_id, chunk_id, task):
 
 def _schedule_chunk_regenerations(job_id, requests, *, retry=False):
     live_config = load_config()
-    fish_workers = max(1, min(FISH_REVIEW_MAX_PARALLEL, int(live_config.get("fish_audio_max_parallel") or 1)))
+    fish_workers = fish_review_workers(live_config)
     with queue_lock:
         job = jobs.get(job_id)
         if not job:
@@ -2353,46 +2318,9 @@ def _schedule_chunk_regenerations(job_id, requests, *, retry=False):
         if job.get("chapter_mode") and snapshot.get("chapter_fallback_words") and job.get("status") in {"queued", "processing", "pausing"}:
             raise ValueError("Pause the job before regenerating a chapter chunk.")
 
-        tasks = job.setdefault("regen_tasks", {})
-        valid_chunks = {chunk.get("id"): chunk for chunk in job.get("chunks") or []}
-        queued = {}
-        requested_at = datetime.now().isoformat()
-        for request_data in requests:
-            chunk_id = request_data.get("chunk_id")
-            previous = tasks.get(chunk_id) or {}
-            chunk = valid_chunks.get(chunk_id) or {}
-            if not chunk_id or (job.get("chunks") is not None and not chunk):
-                raise ValueError("Chunk not found.")
-            if previous.get("status") in {"queued", "running"}:
-                raise ValueError(f"Chunk {chunk_id} is already in the regeneration queue.")
-            if retry:
-                if previous.get("status") not in {"failed", "cancelled"}:
-                    raise ValueError(f"Chunk {chunk_id} has no failed or cancelled request to retry.")
-                request_data = {**previous, "text": previous.get("text") or chunk.get("text")}
-            text = request_data.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError(f"Chunk {chunk_id} does not have text to regenerate.")
-            engine = request_data.get("engine") or snapshot.get("tts_engine") or chunk.get("engine")
-            if engine is not None and not isinstance(engine, str):
-                raise ValueError("The engine name must be text.")
-            engine = _normalize_engine_name(engine) if engine else None
-            strength = request_data.get("emotion_strength")
-            if strength is not None:
-                strength = _validate_review_emotion_strength(strength)
-                if engine != "index_tts":
-                    raise ValueError("Emotion strength override is supported only by IndexTTS.")
-            direction = request_data.get("delivery_instruction")
-            if direction is not None and (not isinstance(direction, str) or re.search(r"\[/?(?:direction|emotion)\]", direction, re.IGNORECASE)):
-                raise ValueError("Enter voice direction without [direction] tags.")
-
-            queued[chunk_id] = {
-                "status": "queued", "requested_at": requested_at, "error": None,
-                "text": text.strip(), "voice": _normalize_voice_payload(request_data.get("voice")),
-                "engine": engine, "delivery_instruction": direction, "emotion_strength": strength,
-            }
-
+        queued = build_regeneration_tasks(job, requests, retry=retry)
         _save_review_regeneration(job_id, job, queued)
-        tasks.update(queued)
+        job.setdefault("regen_tasks", {}).update(queued)
         control = chunk_regen_controls.setdefault(job_id, {"paused": False, "epoch": 0})
         control["fish_workers"] = fish_workers
     _dispatch_review_regeneration(job_id)
@@ -2417,8 +2345,9 @@ def control_library_regeneration(job_id: str):
             return jsonify(success=False, error="Job not found."), 404
         control = chunk_regen_controls.setdefault(job_id, {"paused": False, "epoch": 0})
         if request.method == 'POST':
-            action = (request.get_json(silent=True) or {}).get("action")
-            if action not in {"pause", "resume", "cancel"}:
+            payload = request.get_json(silent=True)
+            action = payload.get("action") if isinstance(payload, dict) else None
+            if action not in ("pause", "resume", "cancel"):
                 return jsonify(success=False, error="Unknown regeneration action."), 400
             if action == "cancel":
                 cancelled = {chunk_id: {**task, "status": "cancelled", "completed_at": datetime.now().isoformat(),
@@ -7343,6 +7272,7 @@ def _hydrate_config_secrets(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             hydrated[key] = current[key]
     # Older snapshots keep their selected model, subject to current spending controls.
     if hydrated.get("tts_engine") == "fish_audio":
+        hydrated["fish_audio_max_parallel"] = current.get("fish_audio_max_parallel", 1)
         if hydrated.get("fish_audio_provider") == "openrouter":
             # Keep shared credentials paired with their current URLs.
             hydrated.update({key: current[key] for key in FISH_OPENROUTER_SHARED_SETTINGS})
@@ -9873,18 +9803,16 @@ def save_review_speaker_profile(job_id: str):
         return jsonify(success=False, error='Unable to save speaker properties'), 500
 
 
-def _validate_review_emotion_strength(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
-        raise ValueError("Emotion strength must be a number between 0 and 1.")
-    return float(value)
-
-
 @app.route('/api/jobs/<job_id>/review/regen', methods=['POST'])
 def request_chunk_regeneration(job_id: str):
     """Schedule a chunk regeneration request."""
-    data = request.json or {}
-    chunk_id = (data.get("chunk_id") or "").strip()
-    updated_text = (data.get("text") or "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or any(
+        not isinstance(data.get(field, ""), str) for field in ("chunk_id", "text")
+    ) or not isinstance(data.get("engine") or "", str):
+        return jsonify(success=False, error="Expected a chunk ID, text and optional engine name."), 400
+    chunk_id = data.get("chunk_id", "").strip()
+    updated_text = data.get("text", "").strip()
     voice_payload = data.get("voice") or {}
     engine_override = (data.get("engine") or "").strip() or None
     delivery_instruction = None
@@ -9911,9 +9839,6 @@ def request_chunk_regeneration(job_id: str):
             _, chunk = _find_chunk_record(job_entry, chunk_id)
             if chunk is None:
                 return jsonify({"success": False, "error": "Chunk not found"}), 404
-            effective_engine = _normalize_engine_name(engine_override or (job_entry.get("config_snapshot") or {}).get("tts_engine") or chunk.get("engine"))
-            if emotion_strength is not None and effective_engine != "index_tts":
-                raise ValueError("Emotion strength override is supported only by IndexTTS.")
             regen_tasks = job_entry.setdefault("regen_tasks", {})
             task_state = regen_tasks.get(chunk_id)
             if task_state and task_state.get("status") in {"queued", "running"}:
@@ -13579,8 +13504,6 @@ def restore_library_item_to_review(job_id):
         if not valid_chunks:
             return jsonify({"success": False, "error": "No chunk files found on disk"}), 400
 
-        from src.review_regeneration import load_regeneration_tasks
-
         regen_tasks = load_regeneration_tasks(job_dir, {chunk["id"] for chunk in valid_chunks if chunk.get("id")})
         with queue_lock:
             existing_job = jobs.get(job_id)
@@ -13593,7 +13516,7 @@ def restore_library_item_to_review(job_id):
             if any(task.get("status") == "queued" for task in regen_tasks.values()):
                 chunk_regen_controls.setdefault(job_id, {
                     "paused": True, "epoch": 0, "reason": "Queue restored after restart. Select Resume to continue.",
-                    "fish_workers": max(1, min(FISH_REVIEW_MAX_PARALLEL, int(config_snapshot.get("fish_audio_max_parallel") or 1))),
+                    "fish_workers": fish_review_workers(config_snapshot),
                 })
             jobs[job_id] = {
                 "job_id": job_id,

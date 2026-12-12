@@ -83,3 +83,40 @@ def test_fish_batch_limits_dispatch_and_retries_only_the_failed_request(monkeypa
     pending.pop(0)()
     assert rendered[before_retry:] == [('2', 'New line 2', {'voice': 'new-id'})]
     assert job['regen_tasks']['2']['status'] == 'completed'
+
+
+def test_partial_utf8_journal_record_does_not_hide_the_next_result(tmp_path):
+    from src.review_regeneration import append_regeneration_tasks, load_regeneration_tasks
+
+    append_regeneration_tasks(tmp_path, {"a": {"status": "running", "text": "Первая"}})
+    with (tmp_path / "review_regeneration.jsonl").open("ab") as journal:
+        journal.write(b'{"b":{"text":"\xd0')
+    append_regeneration_tasks(tmp_path, {"b": {"status": "completed"}, "old": {"status": "failed"}})
+    restored = load_regeneration_tasks(tmp_path, {"a", "b"})
+    assert restored == {"a": {"status": "queued", "text": "Первая"}, "b": {"status": "completed"}}
+
+
+def test_duplicate_batch_is_rejected_before_any_work_is_queued(monkeypatch, tmp_path):
+    job = {"job_dir": str(tmp_path), "review_mode": True, "chunks": [{"id": "one"}]}
+    monkeypatch.setattr(module, "jobs", {"batch": job})
+    client = module.app.test_client()
+    line = {"chunk_id": "one", "text": "Replacement"}
+    response = client.post("/api/jobs/batch/review/regen-batch", json={"chunks": [line, line]})
+    assert response.status_code == 400
+    assert "regen_tasks" not in job
+    assert not list(tmp_path.iterdir())
+    assert client.post("/api/jobs/batch/review/regen", json={"chunk_id": 7}).status_code == 400
+    assert client.post("/api/library/batch/regeneration-control", json={"action": []}).status_code == 400
+
+
+def test_fish_capacity_is_bounded_and_independent_from_local_inference(monkeypatch):
+    from src.review_regeneration import fish_review_workers, reserve_regeneration_tasks
+
+    assert fish_review_workers({"fish_audio_max_parallel": "invalid"}) == 1
+    assert fish_review_workers({"fish_audio_max_parallel": 99}) == 5
+    monkeypatch.setattr(module, "load_config", lambda: {"fish_audio_max_parallel": 2})
+    config = module._hydrate_config_secrets({"tts_engine": "fish_audio", "fish_audio_max_parallel": 1})
+    tasks = {i: {"engine": "fish_audio" if i < 4 else "kokoro", "status": "queued"} for i in range(6)}
+    control = {"fish_workers": fish_review_workers(config)}
+    assert [i for _, i, _ in reserve_regeneration_tasks(tasks, control)] == [0, 1, 4]
+    assert reserve_regeneration_tasks(tasks, control) == []
