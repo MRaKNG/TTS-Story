@@ -35,29 +35,39 @@ def _win_long_path(path) -> str:
     return abs_path
 
 
-def _merge_mono_and_stereo_wavs(input_files, target: Path) -> bool:
+def append_pcm(output: sf.SoundFile, path) -> None:
+    """Append one narration fragment at the destination sample rate and channel count."""
+    with sf.SoundFile(_win_long_path(path)) as source:
+        if source.frames <= 0 or source.channels not in (1, 2) or source.channels > output.channels:
+            raise ValueError(f"Invalid narration audio in {Path(path).name}.")
+        if source.samplerate == output.samplerate:
+            for block in source.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                output.write(np.broadcast_to(block, (len(block), output.channels)))
+            return
+        from scipy.signal import resample_poly
+
+        divisor = math.gcd(output.samplerate, source.samplerate)
+        pcm = resample_poly(source.read(dtype="float32", always_2d=True),
+                            output.samplerate // divisor, source.samplerate // divisor, axis=0)
+        output.write(np.broadcast_to(pcm, (len(pcm), output.channels)))
+
+
+def _normalize_wav_inputs(input_files, target: Path) -> bool:
     """Make PCM input uniform before FFmpeg reads it through the concat demuxer."""
-    if not all(Path(file).suffix.lower() == ".wav" for file in input_files):
+    if len(input_files) < 2 or not all(Path(file).suffix.lower() == ".wav" for file in input_files):
         return False
     layouts = [sf.info(_win_long_path(file)) for file in input_files]
-    if {layout.channels for layout in layouts} != {1, 2}:
+    formats = {(layout.channels, layout.samplerate, layout.subtype) for layout in layouts}
+    if len(formats) == 1:
         return False
-
-    sample_rate = layouts[0].samplerate
+    channels = max(layout.channels for layout in layouts)
+    if channels > 2:
+        raise ValueError("Mixed WAV formats require mono or stereo input.")
+    sample_rate = max(layout.samplerate for layout in layouts)
     with sf.SoundFile(_win_long_path(target), mode="w", format="RF64", subtype="PCM_24",
-                      samplerate=sample_rate, channels=2) as output:
-        for file, layout in zip(input_files, layouts):
-            with sf.SoundFile(_win_long_path(file)) as source:
-                if layout.samplerate == sample_rate:
-                    for block in source.blocks(blocksize=65536, dtype="float32", always_2d=True):
-                        output.write(np.broadcast_to(block, (len(block), 2)))
-                else:
-                    from scipy.signal import resample_poly
-
-                    audio = source.read(dtype="float32", always_2d=True)
-                    divisor = math.gcd(sample_rate, layout.samplerate)
-                    resampled = resample_poly(audio, sample_rate // divisor, layout.samplerate // divisor, axis=0)
-                    output.write(np.broadcast_to(resampled, (len(resampled), 2)))
+                      samplerate=sample_rate, channels=channels) as output:
+        for file in input_files:
+            append_pcm(output, file)
     return True
 
 
@@ -123,6 +133,29 @@ if _ffmpeg_path:
     ffprobe_path = _ffmpeg_path.replace("ffmpeg", "ffprobe")
     if os.path.exists(ffprobe_path):
         AudioSegment.ffprobe = ffprobe_path
+
+
+def _run_ffmpeg_progress(command, duration, on_progress, failure, *, cwd=None):
+    """Stream progress while keeping stderr off the pipe, even for noisy inputs."""
+    with tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=errors,
+                              encoding="utf-8", errors="replace") as process:
+            last_value = -1
+            for line in process.stdout:
+                key, _, value = line.strip().partition("=")
+                # Both historical out_time_ms and out_time_us contain microseconds.
+                if key not in {"out_time_us", "out_time_ms"} or not value.isdigit() or duration <= 0:
+                    continue
+                timestamp = int(value)
+                if on_progress and timestamp > last_value:
+                    last_value = timestamp
+                    on_progress(min(timestamp / 1_000_000 / duration, 1.0))
+            code = process.wait()
+            if code:
+                end = errors.seek(0, os.SEEK_END)
+                errors.seek(max(0, end - 8192))
+                detail = errors.read().decode("utf-8", "replace").strip()
+                raise RuntimeError(f"{failure}: {detail or f'exit code {code}'}")
 
 
 class AudioMerger:
@@ -220,9 +253,6 @@ class AudioMerger:
         intro_silence = _make_silence_wav(self.intro_silence_ms, "intro")
         segment_silence = _make_silence_wav(self.inter_chunk_silence_ms, "segment")
 
-        if intro_silence:
-            expanded_files = [intro_silence] + expanded_files
-
         if segment_silence and len(expanded_files) > 1:
             interleaved: List[str] = []
             for idx, file_path in enumerate(expanded_files):
@@ -230,6 +260,9 @@ class AudioMerger:
                 if idx < len(expanded_files) - 1:
                     interleaved.append(segment_silence)
             expanded_files = interleaved
+
+        if intro_silence:
+            expanded_files.insert(0, intro_silence)
 
         try:
             if not self._merge_with_ffmpeg(expanded_files, output_path, format, progress_callback):
@@ -272,12 +305,13 @@ class AudioMerger:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         list_file = output_path.with_suffix(".concat.txt")
-        stereo_input = output_path.parent / f".merge-stereo-{uuid4().hex}.wav"
+        normalized_input = output_path.parent / f".merge-pcm-{uuid4().hex}.wav"
         try:
-            concat_files = [stereo_input] if _merge_mono_and_stereo_wavs(input_files, stereo_input) else input_files
+            concat_files = [normalized_input] if _normalize_wav_inputs(input_files, normalized_input) else input_files
             with list_file.open("w", encoding="utf-8") as handle:
                 for file_path in concat_files:
-                    handle.write(f"file '{Path(file_path).as_posix()}'\n")
+                    path = Path(file_path).resolve().as_posix().replace("'", "'\\''")
+                    handle.write(f"file '{path}'\n")
 
             codec_args = []
             filter_args = []
@@ -359,7 +393,7 @@ class AudioMerger:
         finally:
             try:
                 list_file.unlink(missing_ok=True)
-                stereo_input.unlink(missing_ok=True)
+                normalized_input.unlink(missing_ok=True)
             except Exception:
                 pass
         
@@ -505,36 +539,11 @@ class AudioMerger:
             ])
 
         cmd.extend(["-f", "ipod", "-y", _win_long_path(output_file)])
-        process = subprocess.Popen(
-            [str(item) for item in cmd],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            universal_newlines=True,
+        _run_ffmpeg_progress(
+            cmd, duration_seconds,
+            (lambda ratio: progress_callback(min(ratio, 0.99))) if progress_callback else None,
+            f"FFmpeg AAC encoding failed for {Path(input_file).name}",
         )
-
-        if process.stdout is not None:
-            for raw_line in process.stdout:
-                line = raw_line.strip()
-                if line.startswith("out_time_ms=") and duration_seconds > 0:
-                    try:
-                        encoded_seconds = int(line.split("=", 1)[1]) / 1_000_000
-                        ratio = min(max(encoded_seconds / duration_seconds, 0.0), 0.99)
-                        if progress_callback:
-                            progress_callback(ratio)
-                    except (TypeError, ValueError):
-                        pass
-
-        stderr_output = process.stderr.read() if process.stderr is not None else ""
-        return_code = process.wait()
-        process.stdout.close()
-        process.stderr.close()
-        if return_code != 0:
-            raise RuntimeError(
-                f"FFmpeg AAC encoding failed for {Path(input_file).name}: "
-                f"{stderr_output.strip() or f'exit code {return_code}'}"
-            )
         if not output_file.exists() or output_file.stat().st_size <= 0:
             raise RuntimeError(
                 f"FFmpeg reported success but did not create AAC output for {Path(input_file).name}"
@@ -662,18 +671,10 @@ class AudioMerger:
                             "-movflags", "+faststart", "-f", "mp4", "-y", result_file.name])
 
             report(0.5)
-            # A diagnostics file can fill without blocking the FFmpeg progress pipe.
-            with tempfile.TemporaryFile() as errors:
-                with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, stderr=errors, text=True) as process:
-                    for line in process.stdout:
-                        if line.startswith("out_time_us="):
-                            value = line.partition("=")[2].strip()
-                            if value.isdigit():
-                                report(0.5 + 0.45 * min(int(value) / 1_000_000 / cursor, 1.0))
-                    if process.wait():
-                        end = errors.seek(0, os.SEEK_END)
-                        errors.seek(max(0, end - 8192))
-                        raise RuntimeError(f"FFmpeg could not build M4B: {errors.read().decode('utf-8', 'replace').strip()}")
+            _run_ffmpeg_progress(
+                command, cursor, lambda ratio: report(0.5 + 0.45 * ratio),
+                "FFmpeg could not build M4B", cwd=work,
+            )
 
             markers = probe(result_file, "chapter=start_time,end_time:chapter_tags=title").get("chapters", [])
             if len(markers) != len(chapter_metadata) or any(

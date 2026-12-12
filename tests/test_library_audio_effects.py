@@ -88,6 +88,24 @@ class LibraryAudioEffectsTest(unittest.TestCase):
         np.testing.assert_array_equal(audio[: self.sample_rate, 0], audio[: self.sample_rate, 1])
         self.assertFalse(np.allclose(audio[self.sample_rate:, 0], audio[self.sample_rate:, 1]))
 
+    @unittest.skipUnless(_find_ffmpeg(), "FFmpeg not available")
+    def test_mono_chunks_with_different_rates_keep_duration_and_pitch(self):
+        second = self.folder / "reader's voice.wav"
+        sf.write(second, self.samples[::2], self.sample_rate // 2, subtype="FLOAT")
+        merged = self.folder / "chapter.wav"
+        AudioMerger().merge_wav_files([self.chunk, second], str(merged), format="wav")
+        audio, rate = sf.read(merged)
+        self.assertEqual(audio.shape, (2 * self.sample_rate,))
+        self.assertEqual(rate, self.sample_rate)
+        np.testing.assert_allclose(audio[rate + 100:-100], self.samples[100:-100], atol=0.001)
+
+    @unittest.skipUnless(_find_ffmpeg(), "FFmpeg not available")
+    def test_intro_does_not_add_an_extra_inter_chunk_gap(self):
+        merged = self.folder / "chapter.wav"
+        merger = AudioMerger(intro_silence_ms=50, inter_chunk_silence_ms=100)
+        merger.merge_wav_files([self.chunk, self.chunk], str(merged), format="wav", cleanup_chunks=False)
+        self.assertAlmostEqual(sf.info(merged).duration, 2.15, places=4)
+
     def test_invalid_ranges_are_rejected_before_rendering(self):
         for effects in ({"volume_db": float("inf")}, {"speed": -1}, {"highpass_hz": 800, "lowpass_hz": 600}):
             with self.subTest(effects=effects), self.assertRaises(ValueError):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
@@ -25,13 +26,12 @@ def test_m4b_aac_encoding_reports_time_based_progress(monkeypatch, tmp_path):
             "out_time_ms=25000000\nprogress=continue\n"
             "out_time_ms=50000000\nprogress=end\n"
         )
-        stderr = io.StringIO("")
 
         @staticmethod
         def wait():
             return 0
 
-    monkeypatch.setattr(audio_merger_module.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    monkeypatch.setattr(audio_merger_module.subprocess, "Popen", lambda *args, **kwargs: nullcontext(FakeProcess()))
     progress = []
 
     AudioMerger()._encode_chapter_to_aac(
@@ -51,13 +51,16 @@ def test_m4b_aac_encoding_reports_time_based_progress(monkeypatch, tmp_path):
 def test_m4b_aac_encoding_surfaces_ffmpeg_failure(monkeypatch, tmp_path):
     class FakeProcess:
         stdout = io.StringIO("")
-        stderr = io.StringIO("invalid input stream")
 
         @staticmethod
         def wait():
             return 1
 
-    monkeypatch.setattr(audio_merger_module.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    def failing_process(*args, stderr, **kwargs):
+        stderr.write(b"x" * 100_000 + b"invalid input stream")
+        return nullcontext(FakeProcess())
+
+    monkeypatch.setattr(audio_merger_module.subprocess, "Popen", failing_process)
 
     try:
         AudioMerger()._encode_chapter_to_aac(

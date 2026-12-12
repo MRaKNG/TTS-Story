@@ -254,7 +254,7 @@ def test_generate_page_offers_profile_retry_without_reprocessing_text():
     javascript = (PROJECT_ROOT / "static" / "js" / "main.js").read_text(encoding="utf-8")
 
     assert 'id="build-speaker-profiles-btn"' in template
-    assert "await fetchSpeakerProfiles();" in javascript
+    assert "await fetchSpeakerProfiles({includeReady: includeReadyInBatchActions()});" in javascript
     assert "buildProfilesBtn.disabled = !hasDetectedSpeakers" in javascript
 
 

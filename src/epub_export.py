@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 import numpy as np
 import soundfile as sf
 
-from .audio_merger import AudioMerger, _win_long_path
+from .audio_merger import AudioMerger, _win_long_path, append_pcm
 
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
@@ -129,21 +129,7 @@ def _render_audio(fragments, layouts, audio_file, metadata):
             if index:
                 # The pause belongs to the previous fragment so playback is continuous.
                 boundaries.append(round(output.tell() * 1000 / sample_rate))
-            with sf.SoundFile(_win_long_path(path)) as source:
-                if source.frames <= 0 or source.channels not in (1, 2):
-                    raise ValueError(f"Invalid narration audio in {path.name}.")
-
-                if source.samplerate == sample_rate:
-                    for block in source.blocks(blocksize=65536, dtype="float32", always_2d=True):
-                        output.write(np.broadcast_to(block, (len(block), channels)))
-                else:
-                    from math import gcd
-                    from scipy.signal import resample_poly
-
-                    divisor = gcd(sample_rate, source.samplerate)
-                    pcm = resample_poly(source.read(dtype="float32", always_2d=True),
-                                        sample_rate // divisor, source.samplerate // divisor, axis=0)
-                    output.write(np.broadcast_to(pcm, (len(pcm), channels)))
+            append_pcm(output, path)
             if gap_ms and index < len(fragments) - 1:
                 output.write(np.zeros((round(gap_ms * sample_rate / 1000), channels), dtype="float32"))
         boundaries.append(round(output.tell() * 1000 / sample_rate))

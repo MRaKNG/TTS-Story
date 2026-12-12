@@ -8,9 +8,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def test_config_is_ignored_and_sync_never_force_adds_it():
     gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
-    sync_script = (PROJECT_ROOT / "sync-to-git.bat").read_text(encoding="utf-8")
-
     assert "config.json" in gitignore
+    assert "sync-to-git.bat" in gitignore
+    # Personal sync scripts are intentionally excluded from public checkouts.
+    script = PROJECT_ROOT / "sync-to-git.bat"
+    if not script.exists():
+        return
+    sync_script = script.read_text(encoding="utf-8")
     assert 'add -f "%SCRIPT_DIR%\\config.json"' not in sync_script
     assert "--scrub-only" not in sync_script
     assert "config.json is local-only" in sync_script
