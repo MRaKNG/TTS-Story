@@ -53,6 +53,7 @@
         "engine-edge-tts",
         "engine-elevenlabs",
         "engine-openai-tts",
+        "engine-fish-audio",
         "engine-localai-tts",
         "engine-breeze-api",
         "engine-gemini-tts"
@@ -411,6 +412,15 @@
       "keywords": ["OpenAI", "TTS", "speech", "custom endpoint", "voice ID", "API key"],
       "related": ["online-services", "cloud-errors", "generation-times"],
       "engine_ids": ["openai_tts"]
+    },
+    {
+      "id": "engine-fish-audio",
+      "file": "engines/fish-audio.md",
+      "title": "Fish Audio",
+      "summary": "Use Fish Audio voices or saved reference recordings for directed narration, with Free Only and resumable jobs.",
+      "keywords": ["Fish Audio", "S3 Pro Free", "voice cloning", "Russian", "Qwen3", "Voice ID", "quota"],
+      "related": ["engine-qwen3", "voice-prompts", "cloud-errors"],
+      "engine_ids": ["fish_audio"]
     },
     {
       "id": "engine-breeze-api",

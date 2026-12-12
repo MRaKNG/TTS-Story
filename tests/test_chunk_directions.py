@@ -79,7 +79,6 @@ def test_regen_api_passes_direction_through_executor(monkeypatch, review_job, ed
     submitted = []
     calls = []
     monkeypatch.setattr(app_module.chunk_regen_executor, 'submit', submitted.append)
-    monkeypatch.setattr(app_module, '_update_regen_status', lambda *a, **k: None)
     monkeypatch.setattr(app_module, '_perform_chunk_regeneration', lambda *a, **k: calls.append(k))
     payload = {'chunk_id': 'chunk-1', 'text': 'Original words.'}
     if edit is not None:

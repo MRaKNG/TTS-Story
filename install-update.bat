@@ -1,6 +1,18 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
+REM Update this Windows installation from the local customization branch.
+if exist "%~dp0.local-source-revision" (
+    setlocal DisableDelayedExpansion
+    "%~dp0venv\Scripts\python.exe" "%~dp0scripts\update_local_install.py"
+    if errorlevel 1 (
+        pause
+        exit /b 1
+    )
+    pause
+    exit /b 0
+)
+
 set "REPO_URL=https://github.com/Xerophayze/TTS-Story.git"
 set "REPO_DIR=TTS-Story"
 set "GIT_INSTALLER=%TEMP%\git-installer.exe"

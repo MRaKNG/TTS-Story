@@ -41,7 +41,7 @@ def test_analyze_accepts_gemini(name):
                  _normalize_engine_name=lambda value: value.strip().lower(),
                  AVAILABLE_ENGINES=AVAILABLE_ENGINES,
                  _create_text_processor_for_engine=processor,
-                 split_text_into_book_sections=lambda *args: {},
+                 _audio_sections=lambda *args: {},
                  logger=logging.getLogger(__name__))
     exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), 'exec'), scope)
     response = app.test_client().post('/api/analyze', json={

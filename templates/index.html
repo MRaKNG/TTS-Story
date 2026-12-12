@@ -8,10 +8,10 @@
     <link rel="stylesheet" href="/static/css/style.css?v=48">
     <link rel="stylesheet" href="/static/css/help.css?v=4">
     <link rel="stylesheet" href="/static/css/studio.css?v=1">
-    <link rel="stylesheet" href="/static/css/studio-generate.css?v=1">
-    <link rel="stylesheet" href="/static/css/studio-cast.css?v=2">
-    <link rel="stylesheet" href="/static/css/studio-queue.css?v=1">
-    <link rel="stylesheet" href="/static/css/studio-library.css?v=1">
+    <link rel="stylesheet" href="/static/css/studio-generate.css?v=5">
+    <link rel="stylesheet" href="/static/css/studio-cast.css?v=5">
+    <link rel="stylesheet" href="/static/css/studio-queue.css?v=2">
+    <link rel="stylesheet" href="/static/css/studio-library.css?v=3">
     <link rel="stylesheet" href="/static/css/studio-voices.css?v=1">
     <link rel="stylesheet" href="/static/css/studio-settings.css?v=1">
     <link rel="stylesheet" href="/static/css/tutorial.css?v=5">
@@ -76,6 +76,7 @@
                                 </select>
                             </div>
                             <button id="gemini-process-btn" class="btn manuscript-prep-btn" data-icon="auto_fix_high">Prep text</button>
+                            <button type="button" id="gemini-prep-chapters-btn" class="btn manuscript-prep-btn">Prep chapters…</button>
                         </div>
                     </div>
                 </div>
@@ -165,6 +166,19 @@
                     </div>
                 </div>
                 <div class="text-input-wrapper manuscript-editor" id="text-input-wrapper" data-view="raw">
+                    <div class="manuscript-script-controls">
+                        <label>Role <select id="manuscript-role-filter"></select></label>
+                        <label>Chapter <select id="manuscript-chapter-filter"></select></label>
+                        <span id="manuscript-filter-status" role="status"></span>
+                        <button type="button" class="btn btn-xs btn-secondary" id="manuscript-select-passages" aria-pressed="false" hidden>Select passages</button>
+                    </div>
+                    <form id="manuscript-bulk-role-form" class="manuscript-script-controls" hidden>
+                        <span id="manuscript-selection-count" role="status">0 selected</span>
+                        <button type="button" class="btn btn-xs btn-secondary" id="manuscript-select-visible">Select shown</button>
+                        <button type="button" class="btn btn-xs btn-secondary" id="manuscript-clear-selection">Clear selection</button>
+                        <select id="manuscript-bulk-role" aria-label="New role" required></select>
+                        <button type="submit" class="btn btn-xs btn-primary" id="manuscript-bulk-apply" disabled>Apply role</button>
+                    </form>
                     <div class="manuscript-script" id="manuscript-script-view" tabindex="-1" aria-label="Script view"></div>
                     <textarea
                         id="input-text"
@@ -193,6 +207,39 @@
                         </div>
                     </div>
                 </div>
+                <dialog id="manuscript-prep-chapters" aria-labelledby="manuscript-prep-chapters-title">
+                    <header class="mv-context-header">
+                        <h2 id="manuscript-prep-chapters-title">Prep selected chapters</h2>
+                        <button type="button" class="modal-close" aria-label="Close chapter selection">×</button>
+                    </header>
+                    <div class="mv-context-toolbar">
+                        <span id="manuscript-prep-prompt"></span>
+                        <input type="search" id="manuscript-prep-search" placeholder="Find a chapter" aria-label="Find a chapter">
+                    </div>
+                    <div class="mv-context-scroll" id="manuscript-prep-list"></div>
+                    <form class="mv-context-footer" id="manuscript-prep-form">
+                        <span id="manuscript-prep-count" role="status"></span>
+                        <button type="submit" class="btn btn-primary" id="manuscript-prep-submit" disabled>Prep selected</button>
+                    </form>
+                </dialog>
+                <dialog id="manuscript-context" aria-labelledby="manuscript-context-title">
+                    <header class="mv-context-header">
+                        <h2 id="manuscript-context-title"></h2>
+                        <button type="button" class="modal-close" aria-label="Close chapter context" autofocus>×</button>
+                    </header>
+                    <div class="mv-context-toolbar">
+                        <button type="button" class="btn btn-secondary" id="manuscript-context-prev">Previous passage</button>
+                        <button type="button" class="btn btn-secondary" id="manuscript-context-next">Next passage</button>
+                        <span id="manuscript-context-position" role="status"></span>
+                    </div>
+                    <div class="mv-context-scroll" id="manuscript-context-scroll" tabindex="0" aria-label="Full chapter text"></div>
+                    <form id="manuscript-role-form" class="mv-context-footer">
+                        <label>Role <select id="manuscript-edit-role"></select></label>
+                        <button type="submit" class="btn btn-primary" id="manuscript-save-role">Apply role</button>
+                        <button type="button" class="btn btn-secondary" id="manuscript-context-raw">Edit in Raw tags</button>
+                        <span id="manuscript-role-status" role="status"></span>
+                    </form>
+                </dialog>
                 <div class="manuscript-footer">
                     <div class="manuscript-stats">
                         <span class="manuscript-stat"><span class="stat-value" id="stat-speakers">0</span> <span class="stat-unit" data-unit="speaker">speakers</span></span>
@@ -221,6 +268,14 @@
                             </div>
                         </div>
                         <p class="cast-footnote cast-workflow-hint"><a href="#job-tts-engine" id="cast-choose-engine">Choose the engine</a> first, then click a speaker below to assign and preview a voice.</p>
+                        <button type="button" class="btn btn-ghost btn-sm" id="cast-import-open" aria-haspopup="dialog">
+                            <span class="ms" aria-hidden="true">group_add</span>Import roles…
+                        </button>
+                        <details id="cast-prep-roles" hidden>
+                            <summary id="cast-prep-summary">Roles for Prep</summary>
+                            <p class="cast-footnote">Prep can use these roles and descriptions before they appear in the manuscript.</p>
+                            <ul id="cast-prep-list"></ul>
+                        </details>
                         <div id="stats-section" class="cast-body" style="display: none;">
                             <div class="cast-review-summary">
                                 <span id="cast-assignment-summary" role="status" aria-live="polite"></span>
@@ -275,6 +330,7 @@
                                 <option value="gemini_tts">Gemini 3.8 Flash TTS · Cloud</option>
                                 <option value="gemini_tts_lite">Gemini 3.8 Flash-Lite TTS · Cloud</option>
                                 <option value="openai_tts">OpenAI-compatible TTS · Cloud</option>
+                                <option value="fish_audio">Fish Audio</option>
                                 <option value="localai_tts">LocalAI TTS · Self-hosted</option>
                                 <option value="breeze_api">Breeze API · Hosted</option>
                             </select>
@@ -415,8 +471,7 @@
                     </p>
                 </div>
 
-                <!-- Chunk review: one persistent inline panel. library.js moves it under the
-                     chapter row being reviewed and parks it back in this hidden dock. -->
+                <!-- The Library moves this shared review panel into the selected production or chapter. -->
                 <div id="chunk-review-modal-overlay" class="library-review-dock hidden" aria-hidden="true">
                     <section id="chunk-review-modal" class="library-review hidden" aria-labelledby="chunk-review-modal-title">
                         <div class="library-review-head">
@@ -623,7 +678,8 @@
                                 <label class="field">
                                     <span class="field-label">Language</span>
                                     <select id="qwen-voice-language">
-                                        <option value="Auto">Auto</option>
+                                        <option value="russian">Russian</option>
+                                        <option value="auto">Auto</option>
                                     </select>
                                 </label>
                                 <label class="field">
@@ -812,6 +868,7 @@
                                         <option value="gemini_tts">Gemini 3.8 Flash TTS · Cloud</option>
                                         <option value="gemini_tts_lite">Gemini 3.8 Flash-Lite TTS · Cloud</option>
                                         <option value="openai_tts">OpenAI-compatible TTS · Cloud</option>
+                                        <option value="fish_audio">Fish Audio</option>
                                         <option value="localai_tts">LocalAI TTS · Self-hosted</option>
                                         <option value="breeze_api">Breeze API · Hosted</option>
                                     </select>
@@ -874,6 +931,7 @@
                                     <button type="button" class="engine-tab-btn" data-engine-tab="edge-tts">Edge TTS</button>
                                     <button type="button" class="engine-tab-btn" data-engine-tab="elevenlabs">ElevenLabs</button>
                                     <button type="button" class="engine-tab-btn" data-engine-tab="openai-tts">OpenAI TTS</button>
+                                    <button type="button" class="engine-tab-btn" data-engine-tab="fish-audio">Fish Audio</button>
                                     <button type="button" class="engine-tab-btn" data-engine-tab="localai-tts">LocalAI TTS</button>
                                     <button type="button" class="engine-tab-btn" data-engine-tab="breeze-api">Breeze API</button>
                                     <button type="button" class="engine-tab-btn" data-engine-tab="gemini-tts">Gemini TTS</button>
@@ -1352,6 +1410,112 @@
                             </div>
                             <span id="openai-tts-catalog-status" class="help-text engine-action-status" aria-live="polite"></span>
                             <p class="help-text engine-note">Provider charges and limits apply.</p>
+                        </div>
+
+                        <div class="engine-panel" id="engine-panel-fish-audio">
+                            <div class="engine-panel-head">
+                                <span class="engine-group-label">Cloud provider</span>
+                                <div class="section-title-inline settings-panel-title">
+                                    <h4>Fish Audio</h4>
+                                    <button type="button" class="help-icon" data-help-id="engine-fish-audio" aria-label="Help: Fish Audio">?</button>
+                                    <span class="engine-status-pill" data-engine-status-pill>Checking…</span>
+                                </div>
+                            </div>
+                            <div class="engine-section">
+                                <div class="form-group">
+                                    <label for="fish-audio-provider">API provider</label>
+                                    <select id="fish-audio-provider">
+                                        <option value="native">Fish Audio API</option>
+                                        <option value="openrouter">OpenRouter</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" id="fish-audio-native-url-field">
+                                    <label for="fish-audio-base-url">API base URL</label>
+                                    <input type="url" id="fish-audio-base-url" value="https://api.fish.audio">
+                                </div>
+                                <div class="form-group" id="fish-audio-native-key-field">
+                                    <label for="fish-audio-api-key">API key</label>
+                                    <input type="password" id="fish-audio-api-key" autocomplete="off">
+                                    <label class="checkbox-label"><input type="checkbox" id="fish-audio-clear-key"> Remove saved key</label>
+                                </div>
+                                <div class="form-group" id="fish-audio-openrouter-key-field" hidden>
+                                    <label for="fish-audio-openrouter-api-key">OpenRouter API key</label>
+                                    <input type="password" id="fish-audio-openrouter-api-key" autocomplete="off">
+                                    <label class="checkbox-label"><input type="checkbox" id="fish-audio-openrouter-clear-key"> Remove saved key for Fish Audio</label>
+                                    <small class="help-text">Uses an existing key from OpenRouter or from OpenAI TTS configured with the OpenRouter endpoint. Audio arrives as MP3.</small>
+                                </div>
+                                <div class="form-grid">
+                                    <div class="form-group">
+                                        <label for="fish-audio-model">Model</label>
+                                        <select id="fish-audio-model">
+                                            <option value="s3-pro-free">S3 Pro Free</option>
+                                            <option value="s3-pro" data-fish-native-only>S3 Pro</option>
+                                            <option value="drama-3">Drama 3</option>
+                                            <option value="s2.1-pro">S2.1 Pro</option>
+                                            <option value="s2-pro">S2 Pro</option>
+                                            <option value="s1">S1 (deprecated)</option>
+                                            <option value="custom" data-fish-native-only>Other model ID</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group" id="fish-audio-custom-model-field" hidden>
+                                        <label for="fish-audio-custom-model">Custom model ID</label>
+                                        <input type="text" id="fish-audio-custom-model" maxlength="80">
+                                    </div>
+                                    <div class="form-group" id="fish-audio-format-field">
+                                        <label for="fish-audio-format">API audio format</label>
+                                        <select id="fish-audio-format">
+                                            <option value="wav">WAV</option>
+                                            <option value="mp3">MP3</option>
+                                            <option value="opus">Opus</option>
+                                            <option value="pcm">PCM</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fish-audio-speed">Speaking rate</label>
+                                        <input type="number" id="fish-audio-speed" min="0.5" max="2" step="0.05" value="1">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fish-audio-max-parallel">Maximum parallel requests</label>
+                                        <input type="number" id="fish-audio-max-parallel" min="1" max="8" value="1">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fish-audio-timeout">Request timeout (seconds)</label>
+                                        <input type="number" id="fish-audio-timeout" min="10" max="600" value="120">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fish-audio-max-retries">Retries</label>
+                                        <input type="number" id="fish-audio-max-retries" min="0" max="8" value="2">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fish-audio-default-voice">Default Fish Voice ID (optional)</label>
+                                        <input type="text" id="fish-audio-default-voice" maxlength="128">
+                                        <small class="help-text"><a href="https://fish.audio/discovery/" target="_blank" rel="noopener noreferrer">Browse Fish Audio voices</a></small>
+                                    </div>
+                                </div>
+                                <label class="checkbox-label"><input type="checkbox" id="fish-audio-free-only" checked> Free Only</label>
+                                <div id="fish-audio-paid-warning" hidden>
+                                    <p class="help-text">This model may charge API credit. <span id="fish-audio-native-billing-note">The direct Fish Audio API can route unknown model IDs to paid S3 Pro.</span></p>
+                                    <label class="checkbox-label"><input type="checkbox" id="fish-audio-paid-ack"> I accept possible API charges for this model</label>
+                                </div>
+                                <p class="help-text">S3 Pro Free is subject to the selected provider's usage limits. Voice Prompts are sent to that provider with their transcripts.</p>
+                            </div>
+                            <div class="engine-section">
+                                <div class="form-group">
+                                    <label for="fish-audio-test-text">Test text</label>
+                                    <textarea id="fish-audio-test-text" rows="2" maxlength="500">Сегодня мы начинаем новую историю.</textarea>
+                                </div>
+                                <div class="form-group">
+                                    <label for="fish-audio-test-cue">Delivery cue (optional)</label>
+                                    <input type="text" id="fish-audio-test-cue" placeholder="whispering" maxlength="160">
+                                </div>
+                                <div class="engine-actions">
+                                    <button type="button" class="btn btn-secondary engine-save-provider" data-save-provider>Save provider</button>
+                                    <button type="button" class="btn btn-secondary" id="fish-audio-check">Check connection</button>
+                                    <button type="button" class="btn btn-secondary" id="fish-audio-test">Test voice</button>
+                                </div>
+                                <p class="help-text" id="fish-audio-status" role="status" aria-live="polite"></p>
+                                <audio id="fish-audio-test-audio" controls hidden></audio>
+                            </div>
                         </div>
 
                         <div class="engine-panel" id="engine-panel-gemini-tts">
@@ -2092,7 +2256,7 @@
                                     <button type="button" class="help-icon" data-help-id="engine-qwen3" aria-label="Help: Qwen3-TTS">?</button>
                                 </div>
                                 <p class="engine-desc">Custom voice, voice clone and voice design. Each mode normally loads its own 1.7B model; CustomVoice adds built-in speakers and instruction control.</p>
-                                <p class="engine-hw"><span class="ms" aria-hidden="true">memory</span>NVIDIA CUDA recommended · 6–8 GB VRAM, 8 GB+ recommended</p>
+                                <p class="engine-hw"><span class="ms" aria-hidden="true">memory</span>NVIDIA CUDA · AMD ROCm for Voice Design · 8 GB+ VRAM recommended</p>
                             </div>
                             <div class="settings-form-grid">
                                 <div class="form-group">
@@ -2133,6 +2297,17 @@
                                 <div class="form-group">
                                     <label for="qwen3-custom-instruct">Default instruction</label>
                                     <input type="text" id="qwen3-custom-instruct" placeholder="e.g., calm, warm narration">
+                                </div>
+                            </div>
+                            <div class="engine-card">
+                                <h5 class="engine-card-title">Voice Design</h5>
+                                <div class="form-group">
+                                    <label for="qwen3-voice-design-backend">Inference backend</label>
+                                    <select id="qwen3-voice-design-backend">
+                                        <option value="default">Use CustomVoice device setting</option>
+                                        <option value="rocm">AMD ROCm</option>
+                                    </select>
+                                    <small>On Windows, set up the AMD runtime with <code>scripts/setup_qwen3_rocm.py</code>. See the Qwen3-TTS help for the install command.</small>
                                 </div>
                             </div>
                             <div class="engine-card">
@@ -2916,6 +3091,15 @@
                     <input type="number" id="speaker-batch-candidate-count" min="1" max="10" step="1" value="1">
                     <p class="help-text">A single candidate is assigned automatically when compatible with the narration engine, including Gemini. With multiple candidates, open the speaker in the Cast list to choose one.</p>
                 </div>
+                <div class="form-group" id="speaker-batch-qwen-options" hidden>
+                    <label for="speaker-batch-size">Speakers per GPU batch</label>
+                    <select id="speaker-batch-size">
+                        <option value="1">1</option>
+                        <option value="2">2</option>
+                        <option value="4" selected>4</option>
+                    </select>
+                    <p class="help-text">Generates one candidate per speaker in each GPU call. Pause finishes the current group first.</p>
+                </div>
                 <div class="batch-progress" id="speaker-batch-progress" style="display: none;">
                     <div class="batch-progress-track">
                         <div class="batch-progress-fill" id="speaker-batch-progress-fill" style="width: 0%;"></div>
@@ -3044,6 +3228,27 @@
             </div>
         </div>
     </div>
+
+    <dialog id="cast-import-dialog" aria-labelledby="cast-import-title">
+        <form id="cast-import-form">
+            <header>
+                <h2 id="cast-import-title">Import roles</h2>
+                <button type="button" class="modal-close" id="cast-import-close" aria-label="Close">×</button>
+            </header>
+            <p id="cast-import-destination"></p>
+            <label for="cast-import-source">Source project</label>
+            <select id="cast-import-source" autofocus></select>
+            <div class="cast-import-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="cast-import-all" disabled>Select all</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="cast-import-clear" disabled>Clear</button>
+            </div>
+            <div id="cast-import-list" role="group" aria-label="Roles to import"></div>
+            <footer>
+                <span id="cast-import-status" role="status"></span>
+                <button type="submit" class="btn btn-primary" id="cast-import-submit" disabled>Import selected</button>
+            </footer>
+        </form>
+    </dialog>
 
     <div class="modal-overlay hidden" id="project-modal-overlay">
         <div class="modal hidden" id="project-modal" style="max-width: 720px; width: 95%;">
@@ -3320,6 +3525,7 @@
                                     <option value="gemini_tts">Gemini 3.8 Flash TTS · Cloud</option>
                                     <option value="gemini_tts_lite">Gemini 3.8 Flash-Lite TTS · Cloud</option>
                                     <option value="openai_tts">OpenAI-compatible TTS</option>
+                                    <option value="fish_audio">Fish Audio</option>
                                     <option value="localai_tts">LocalAI TTS</option>
                                     <option value="breeze_api">Breeze API · Hosted</option>
                                 </select>
@@ -3349,16 +3555,17 @@
     <script src="/static/js/api-access.js?v=1"></script>
     <script src="/static/js/help.js?v=4"></script>
     <script src="/static/js/localai-models.js?v=1"></script>
-    <script src="/static/js/main.js?v=104"></script>
+    <script src="/static/js/main.js?v=113"></script>
     <script src="/static/js/breeze-api.js?v=5"></script>
     <script src="/static/js/gemini-tts.js?v=14"></script>
-    <script src="/static/js/queue.js?v=9"></script>
-<script src="/static/js/library.js?v=67"></script>
-<script src="/static/js/voice-manager.js?v=20"></script>
-<script src="/static/js/settings.js?v=44"></script>
+    <script src="/static/js/queue.js?v=11"></script>
+<script src="/static/js/library.js?v=72"></script>
+<script src="/static/js/voice-manager.js?v=21"></script>
+<script src="/static/js/settings.js?v=45"></script>
     <script src="/static/js/tutorial.js?v=10"></script>
     <script src="/static/js/studio.js?v=1"></script>
-    <script src="/static/js/manuscript-view.js?v=1"></script>
-    <script src="/static/js/cast-view.js?v=2"></script>
+    <script src="/static/js/manuscript-view.js?v=9"></script>
+    <script src="/static/js/cast-view.js?v=5"></script>
+    <script src="/static/js/workspace-recovery.js?v=1"></script>
 </body>
 </html>

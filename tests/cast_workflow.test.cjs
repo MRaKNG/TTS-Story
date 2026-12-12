@@ -78,6 +78,44 @@ test('undated legacy projects do not prevent newly saved projects sorting first'
     assert.deepEqual(projects.map(p => p.name), ['new', 'old', 'fallback', 'missing', 'invalid']);
 });
 
+test('import offers only the selected manuscript and its explicit Prep roster', () => {
+    const context = vm.createContext({window: {localAIEngineChoice: engine => ({engine})}});
+    for (const fn of ['normalizeSpeakerLabel', 'normalizeSpeakerKey', 'castRoleTag', 'castTagsInText', 'getCastTransferRoles']) {
+        loadFunction(context, `function ${fn}(`);
+    }
+    const roles = context.getCastTransferRoles({
+        text: '[present-male]Here.[/present-male] [/orphan] [emotion]Quiet[/emotion]',
+        engine: 'fish_audio',
+        role_tags: ['for-prep'],
+        speaker_profiles: {
+            presentmale: {description: 'An older profile with no name field'},
+            forprep: {name: 'for-prep', description: 'Also called Pathfinder'},
+            obsolete: {name: 'replaced-voice', description: 'Stale data'}
+        },
+        assignments: {'present-male': {voice: 'fish-voice-id'}, 'other-project': {voice: 'unused'}},
+        fx_state: {'other-project': {speed: 1.12}},
+        turbo_selections: {'replaced-voice': {reference: 'old.wav'}, 'for-prep': {reference: 'guide.wav'}}
+    });
+    assert.deepEqual([...roles.keys()], ['present-male', 'for-prep']);
+    assert.equal(roles.get('present-male').fish.id, 'fish-voice-id');
+    assert.equal(roles.get('present-male').profile.description, 'An older profile with no name field');
+    assert.equal(roles.get('for-prep').inManuscript, false);
+    assert.equal(roles.get('for-prep').reference, 'guide.wav');
+    assert.deepEqual([...context.getCastTransferRoles({text: '[second]Another volume.[/second]'}).keys()], ['second']);
+});
+
+test('reassigning the final passage retires the replaced role while unused Prep roles stay available', () => {
+    const tags = new Set(['old-role', 'still-speaking', 'waiting-role']);
+    let changes = 0;
+    const context = vm.createContext({projectRoleTags: tags, projectRosterChanged: () => { changes += 1; }});
+    for (const fn of ['castRoleTag', 'castTagsInText', 'dropReassignedProjectRoles']) {
+        loadFunction(context, `function ${fn}(`);
+    }
+    context.dropReassignedProjectRoles(['old-role', 'still-speaking'], '[still-speaking]Keeps a line.[/still-speaking]');
+    assert.deepEqual([...tags], ['still-speaking', 'waiting-role']);
+    assert.equal(changes, 1);
+});
+
 test('Library data is not fetched while the Generate page is active', async () => {
     const library = fs.readFileSync(path.join(__dirname, '../static/js/library.js'), 'utf8');
     let active = false, requests = 0, renders = 0;

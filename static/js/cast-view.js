@@ -17,6 +17,7 @@ let castSpeakerNames = [];
 let castStatsSnapshot = null;
 let castRenderQueued = false;
 let castLastSignature = '';
+let castPrepSignature = '';
 let castPreview = null;
 let castDrawerReturnFocus = null;
 
@@ -118,6 +119,17 @@ function castVoiceInfo(speaker, row = castAssignmentRow(speaker)) {
         || (typeof isQwenCloneEngine === 'function' && isQwenCloneEngine(engine))
         || (typeof isOmniVoiceCloneEngine === 'function' && isOmniVoiceCloneEngine(engine));
 
+    if (engine === 'fish_audio' && typeof fishVoiceAssignment === 'function') {
+        const voice = fishVoiceAssignment(speaker, row);
+        if (voice.audio_prompt_path) {
+            return { primary: castSampleName(voice.audio_prompt_path), secondary: 'inline clone', state: 'set' };
+        }
+        if (voice.extra?.fish_audio_source === 'sample') {
+            return { primary: 'Select a Voice Prompt', secondary: '', state: 'missing' };
+        }
+        if (voice.voice) return { primary: voice.voice, secondary: 'Fish Audio Voice ID', state: 'set' };
+        return { primary: 'Default', secondary: settings?.fish_audio_default_voice || 'Fish Audio', state: 'default' };
+    }
     if (sampleEngine) {
         const refSelect = row?.querySelector('.reference-select');
         const reference = (refSelect?.value || (engine !== 'breeze_api' ? selections[speaker] : '') || '').trim();
@@ -324,6 +336,7 @@ function castBuildDetails(entries, stats) {
 }
 
 function castRenderNow(options = {}) {
+    castRenderPrepRoles();
     const list = document.getElementById('speakers-list');
     const section = document.getElementById('cast-section');
     if (!list) return;
@@ -382,6 +395,63 @@ function castRenderNow(options = {}) {
                 ? entries.map(entry => ({ name: entry.name, color: entry.color, ready: entry.ready, voiceLabel: entry.voiceLabel }))
                 : []
         }
+    }));
+}
+
+function castRenderPrepRoles() {
+    const roster = document.getElementById('cast-prep-roles');
+    if (!roster) return;
+    const list = document.getElementById('cast-prep-list');
+    const entries = [...projectRoleTags].sort().map(tag => {
+        const profile = speakerProfiles[normalizeSpeakerKey(tag)];
+        const fish = fishVoicePreferences.get(tag);
+        const reference = turboSelectionState[tag];
+        const voices = projectRoleVoices.get(tag);
+        const voiceNames = [
+            fish?.source === 'id' && fish.id ? `Fish Audio · ${fish.id}` : '',
+            reference ? `Sample · ${castSampleName(reference)}` : '',
+            ...Object.entries(voices || {}).filter(([, voice]) => voice?.voice)
+                .map(([engine, voice]) => `${engine} · ${voice.voice}`)
+        ].filter(Boolean);
+        return {tag, description: profile?.description || '', voiceNames};
+    });
+    const signature = JSON.stringify([activeProjectId, entries]);
+    if (signature === castPrepSignature) return;
+    castPrepSignature = signature;
+    const open = new Set([...list.querySelectorAll('details[open]')].map(entry => entry.dataset.role));
+    roster.hidden = !entries.length;
+    const project = String(activeProjectId ?? '');
+    if (roster.dataset.project !== project) {
+        roster.dataset.project = project;
+        roster.open = !currentStats?.has_speaker_tags;
+    }
+    document.getElementById('cast-prep-summary').textContent = `Roles for Prep (${entries.length})`;
+    list.replaceChildren(...entries.map(({tag, description, voiceNames}) => {
+        const entry = castMakeEl('li');
+        const detail = castMakeEl('details');
+        detail.dataset.role = tag;
+        detail.open = open.has(tag);
+        detail.append(castMakeEl('summary', '', `[${tag}]`));
+        if (voiceNames.length) detail.append(castMakeEl('p', 'cast-footnote', voiceNames.join(' / ')));
+        const editor = castMakeEl('textarea');
+        editor.setAttribute('aria-label', `Character description for ${tag}`);
+        editor.placeholder = 'Name, aliases and details that help Prep recognize the character';
+        editor.value = description;
+        editor.addEventListener('change', () => {
+            if (!projectRoleTags.has(tag)) return;
+            const previous = speakerProfiles[normalizeSpeakerKey(tag)];
+            setSpeakerProfiles({[tag]: {...previous, name: tag, description: editor.value.trim()}}, {replace: false});
+            projectRosterChanged();
+        });
+        const remove = castMakeEl('button', 'btn btn-ghost btn-sm', 'Remove from Prep list');
+        remove.type = 'button';
+        remove.addEventListener('click', () => {
+            projectRoleTags.delete(tag);
+            projectRosterChanged();
+        });
+        detail.append(editor, remove);
+        entry.append(detail);
+        return entry;
     }));
 }
 
@@ -574,10 +644,125 @@ function castDrawerClosed(speaker) {
 
 /* ---------- wiring ---------- */
 
+function castImportInit() {
+    const dialog = document.getElementById('cast-import-dialog');
+    if (!dialog) return;
+    const source = document.getElementById('cast-import-source');
+    const list = document.getElementById('cast-import-list');
+    const status = document.getElementById('cast-import-status');
+    const submit = document.getElementById('cast-import-submit');
+    const selectAll = document.getElementById('cast-import-all');
+    const clear = document.getElementById('cast-import-clear');
+    let destination;
+    let roles = new Map();
+    let request = 0;
+    const checkboxes = () => [...list.querySelectorAll('input[type="checkbox"]')];
+    const updateSelection = () => {
+        const selected = checkboxes().filter(input => input.checked).length;
+        selectAll.disabled = !roles.size || selected === roles.size;
+        clear.disabled = submit.disabled = selected === 0;
+        status.textContent = roles.size ? `${selected} of ${roles.size} selected` : '';
+    };
+    const clearList = () => {
+        roles = new Map();
+        list.replaceChildren();
+        updateSelection();
+    };
+    const isCurrent = id => dialog.open && id === request && destination === activeProjectId;
+
+    document.getElementById('cast-import-open').addEventListener('click', async () => {
+        destination = activeProjectId;
+        const destinationName = destination
+            ? document.getElementById('project-current-name')?.textContent : 'Unsaved project';
+        document.getElementById('cast-import-destination').textContent = `Import into ${destinationName}`;
+        const id = ++request;
+        source.replaceChildren(new Option('Choose a project…', ''));
+        source.disabled = true;
+        clearList();
+        status.textContent = 'Loading projects…';
+        dialog.showModal();
+        try {
+            const projects = (await refreshProjectLibrary())
+                .filter(project => String(project.id) !== String(destination));
+            if (!isCurrent(id)) return;
+            source.append(...projects.map(project => new Option(project.name, project.id)));
+            source.disabled = !projects.length;
+            status.textContent = projects.length ? '' : 'No other saved projects.';
+        } catch (error) {
+            if (isCurrent(id)) status.textContent = error.message || 'Could not load projects.';
+        }
+    });
+
+    source.addEventListener('change', async () => {
+        const id = ++request;
+        clearList();
+        if (!source.value) return;
+        status.textContent = 'Loading roles…';
+        try {
+            const project = await fetchSavedProject(source.value);
+            if (!isCurrent(id)) return;
+            roles = getCastTransferRoles(project);
+            const manuscriptTags = castTagsInText(document.getElementById('input-text')?.value);
+            const rows = new Map(getAssignmentRows().map(row => [castRoleTag(row.dataset.speaker), row]));
+            for (const [tag, role] of [...roles].sort(([left], [right]) => left.localeCompare(right))) {
+                const row = rows.get(tag);
+                const existing = projectRoleTags.has(tag) || (manuscriptTags.has(tag) && (
+                    speakerProfiles[normalizeSpeakerKey(tag)]
+                    || fishVoicePreferences.has(tag) || turboSelectionState[tag]
+                    || speakerReadyState[tag] || voiceFxState[tag]?.pitch || (voiceFxState[tag]?.speed ?? 1) !== 1
+                    || row?.querySelector('.voice-select')?.value || row?.querySelector('.localai-voice-input')?.value
+                ));
+                const input = document.createElement('input');
+                input.type = 'checkbox';
+                input.value = tag;
+                input.checked = !existing;
+                const content = document.createElement('span');
+                content.textContent = `[${tag}]${role.inManuscript ? '' : ' · saved for Prep'}${existing ? ' · already configured' : ''}`;
+                if (role.profile?.description) {
+                    const description = document.createElement('small');
+                    description.textContent = role.profile.description;
+                    content.append(description);
+                }
+                const label = document.createElement('label');
+                label.append(input, content);
+                list.append(label);
+            }
+            updateSelection();
+            if (!roles.size) status.textContent = 'This project has no roles.';
+        } catch (error) {
+            if (isCurrent(id)) status.textContent = error.message || 'Could not load roles.';
+        }
+    });
+
+    list.addEventListener('change', updateSelection);
+    for (const button of [selectAll, clear]) {
+        button.addEventListener('click', () => {
+            checkboxes().forEach(input => { input.checked = button === selectAll; });
+            updateSelection();
+        });
+    }
+    document.getElementById('cast-import-close').addEventListener('click', () => dialog.close());
+    document.getElementById('cast-import-form').addEventListener('submit', event => {
+        event.preventDefault();
+        if (!isCurrent(request)) {
+            dialog.close();
+            showNotification('The destination project changed. Open Import roles again.', 'warning');
+            return;
+        }
+        const selected = checkboxes().filter(input => input.checked).map(input => input.value);
+        if (!selected.length) return;
+        importProjectRoles(roles, selected);
+        dialog.close();
+        document.getElementById('cast-prep-roles').open = true;
+        showNotification(`Added ${selected.length} ${selected.length === 1 ? 'role' : 'roles'} to Roles for Prep. Save the project to keep them.`, 'success');
+    });
+}
+
 function castViewInit() {
     const section = document.getElementById('cast-section');
     const list = document.getElementById('speakers-list');
     if (!section || !list) return;
+    castImportInit();
 
     document.getElementById('cast-choose-engine')?.addEventListener('click', event => {
         event.preventDefault();

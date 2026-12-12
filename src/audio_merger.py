@@ -1,12 +1,18 @@
 """
 Audio Merger - Combines audio chunks into single file
 """
+import json
 import logging
+import math
 import os
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from uuid import uuid4
 from pydub import AudioSegment
 import soundfile as sf
 import numpy as np
@@ -27,6 +33,32 @@ def _win_long_path(path) -> str:
     if len(abs_path) >= 240:
         return "\\\\?\\" + abs_path
     return abs_path
+
+
+def _merge_mono_and_stereo_wavs(input_files, target: Path) -> bool:
+    """Make PCM input uniform before FFmpeg reads it through the concat demuxer."""
+    if not all(Path(file).suffix.lower() == ".wav" for file in input_files):
+        return False
+    layouts = [sf.info(_win_long_path(file)) for file in input_files]
+    if {layout.channels for layout in layouts} != {1, 2}:
+        return False
+
+    sample_rate = layouts[0].samplerate
+    with sf.SoundFile(_win_long_path(target), mode="w", format="RF64", subtype="PCM_24",
+                      samplerate=sample_rate, channels=2) as output:
+        for file, layout in zip(input_files, layouts):
+            with sf.SoundFile(_win_long_path(file)) as source:
+                if layout.samplerate == sample_rate:
+                    for block in source.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                        output.write(np.broadcast_to(block, (len(block), 2)))
+                else:
+                    from scipy.signal import resample_poly
+
+                    audio = source.read(dtype="float32", always_2d=True)
+                    divisor = math.gcd(sample_rate, layout.samplerate)
+                    resampled = resample_poly(audio, sample_rate // divisor, layout.samplerate // divisor, axis=0)
+                    output.write(np.broadcast_to(resampled, (len(resampled), 2)))
+    return True
 
 
 # Configure pydub to find ffmpeg - prioritize local tools folder
@@ -240,9 +272,11 @@ class AudioMerger:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         list_file = output_path.with_suffix(".concat.txt")
+        stereo_input = output_path.parent / f".merge-stereo-{uuid4().hex}.wav"
         try:
+            concat_files = [stereo_input] if _merge_mono_and_stereo_wavs(input_files, stereo_input) else input_files
             with list_file.open("w", encoding="utf-8") as handle:
-                for file_path in input_files:
+                for file_path in concat_files:
                     handle.write(f"file '{Path(file_path).as_posix()}'\n")
 
             codec_args = []
@@ -324,8 +358,8 @@ class AudioMerger:
             return False
         finally:
             try:
-                if list_file.exists():
-                    list_file.unlink()
+                list_file.unlink(missing_ok=True)
+                stereo_input.unlink(missing_ok=True)
             except Exception:
                 pass
         
@@ -438,6 +472,7 @@ class AudioMerger:
         ffmpeg_path: str,
         duration_seconds: float = 0.0,
         progress_callback: Optional[Callable[[float], None]] = None,
+        channels: Optional[int] = None,
     ) -> None:
         """Encode a single chapter to AAC format with live FFmpeg progress."""
         cmd = [
@@ -457,6 +492,9 @@ class AudioMerger:
             "-b:a",
             f"{bitrate_kbps}k",
         ]
+
+        if channels is not None:
+            cmd.extend(["-map", "0:a:0", "-ar", "44100", "-ac", str(channels)])
 
         if acx_compliance:
             # Apply loudnorm, aresample, and alimiter during parallel encoding
@@ -490,6 +528,8 @@ class AudioMerger:
 
         stderr_output = process.stderr.read() if process.stderr is not None else ""
         return_code = process.wait()
+        process.stdout.close()
+        process.stderr.close()
         if return_code != 0:
             raise RuntimeError(
                 f"FFmpeg AAC encoding failed for {Path(input_file).name}: "
@@ -512,449 +552,137 @@ class AudioMerger:
         cover_art_path: Optional[str] = None,
         progress_callback: Optional[Callable[[float], None]] = None,
     ) -> str:
-        """
-        Merge audio files into M4B audiobook format with chapter markers.
+        """Encode chapters in parallel, then mux audio, chapter markers and cover together."""
+        if not input_files or len(input_files) != len(chapter_metadata):
+            raise ValueError("M4B export requires an audio file for every chapter")
 
-        Args:
-            input_files: List of input audio file paths
-            output_path: Output M4B file path
-            chapter_metadata: List of chapter dicts with 'title' and 'start_time' (seconds)
-            bitrate_kbps: AAC bitrate (64, 96, 128, 192)
-            acx_compliance: Apply ACX audiobook loudness standards
-            cover_art_path: Optional path to cover art image
-            progress_callback: Optional progress callback
+        ffmpeg = _find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg is required for M4B export")
+        ffprobe = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
+        if not ffprobe.is_file():
+            ffprobe = find_system_tool("ffprobe")
+        if not ffprobe:
+            raise RuntimeError("FFprobe is required to measure M4B chapter durations")
 
-        Returns:
-            Path to M4B file
-        """
-        if not input_files:
-            raise ValueError("No input files provided")
+        def probe(file, entries):
+            result = subprocess.run(
+                [str(ffprobe), "-v", "error", "-select_streams", "a:0",
+                 "-show_entries", entries, "-of", "json", _win_long_path(file)],
+                capture_output=True, encoding="utf-8", errors="replace",
+            )
+            if result.returncode:
+                raise RuntimeError(f"Could not read {Path(file).name}: {result.stderr.strip()}")
+            return json.loads(result.stdout)
 
-        logging.info(f"Merging {len(input_files)} files to M4B with {len(chapter_metadata)} chapters")
+        def audio_info(file):
+            info = probe(file, "format=duration:stream=channels")
+            duration = float(info.get("format", {}).get("duration") or 0)
+            streams = info.get("streams") or []
+            if not streams or not math.isfinite(duration) or duration <= 0:
+                raise ValueError(f"No measurable audio in {Path(file).name}")
+            return duration, streams[0]["channels"]
 
-        # Verify all input files exist
-        for f in input_files:
-            if not os.path.exists(f):
-                raise FileNotFoundError(f"Input file not found: {f}")
-
-        output_path = Path(output_path)
+        output_path = Path(output_path).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        measured = [audio_info(file) for file in input_files]
+        input_durations, channel_counts = zip(*measured)
+        channels = 1 if max(channel_counts) == 1 else 2
+        total_seconds = sum(input_durations)
 
-        ffmpeg_path = _find_ffmpeg()
-        if not ffmpeg_path:
-            raise RuntimeError("ffmpeg not found; required for M4B export")
-
-        # Parallel pre-encode chapters to AAC
-        import concurrent.futures
-        import multiprocessing
-        import threading
-        import time
-
-        # Determine optimal worker count (leave one core free for system)
-        max_workers = min(len(input_files), max(1, (multiprocessing.cpu_count() or 4) - 1))
-        logging.info(f"Using {max_workers} workers for parallel encoding")
-
-        # Create temp directory for encoded files in the same location as output
-        temp_dir = output_path.parent / "temp_aac"
-        temp_dir.mkdir(exist_ok=True)
-
-        encoded_files = []
-        parallel_success = False
-        list_file = None
-        metadata_file = None
-
-        try:
-            encode_start = time.time()
-            input_durations = []
-            for input_file in input_files:
+        def report(progress):
+            if progress_callback:
                 try:
-                    from pydub.utils import mediainfo
-                    input_durations.append(float(mediainfo(str(input_file)).get("duration", 0)))
-                except Exception as exc:
-                    logging.warning("Could not measure M4B source duration for %s: %s", input_file, exc)
-                    input_durations.append(0.0)
+                    progress_callback(progress)
+                except Exception:
+                    logging.debug("M4B progress callback failed", exc_info=True)
 
-            # Track time-based progress for every encoder. This is especially
-            # important when a complete audiobook is stored as one long file:
-            # the previous implementation stayed at 0% until that file ended.
-            progress_lock = threading.Lock()
-            encode_ratios = [0.0] * len(input_files)
-            progress_weights = [duration if duration > 0 else 1.0 for duration in input_durations]
-            total_weight = sum(progress_weights) or float(len(input_files) or 1)
+        with tempfile.TemporaryDirectory(prefix=".m4b-", dir=output_path.parent) as temp:
+            work = Path(temp)
+            encoded = [work / f"chapter-{index}.m4a" for index in range(len(input_files))]
+            encode_progress = [0.0] * len(input_files)
+            progress_lock = Lock()
 
-            def report_encode_progress(index: int, ratio: float) -> None:
-                with progress_lock:
-                    encode_ratios[index] = max(encode_ratios[index], min(max(ratio, 0.0), 1.0))
-                    combined_ratio = sum(
-                        item_ratio * weight
-                        for item_ratio, weight in zip(encode_ratios, progress_weights)
-                    ) / total_weight
-                if progress_callback:
-                    try:
-                        progress_callback(combined_ratio * 0.5)
-                    except Exception:
-                        pass
+            def encode(index, source):
+                def update(ratio):
+                    with progress_lock:
+                        encode_progress[index] = input_durations[index] * ratio
+                        report(0.5 * sum(encode_progress) / total_seconds)
 
-            # Encode files in parallel
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {}
-                for i, input_file in enumerate(input_files):
-                    output_file = temp_dir / f"chapter_{i:03d}.m4a"
-                    future = executor.submit(
-                        self._encode_chapter_to_aac,
-                        input_file,
-                        output_file,
-                        bitrate_kbps,
-                        acx_compliance,
-                        ffmpeg_path,
-                        input_durations[i],
-                        lambda ratio, index=i: report_encode_progress(index, ratio),
-                    )
-                    futures[future] = output_file
+                self._encode_chapter_to_aac(
+                    source, encoded[index], bitrate_kbps, acx_compliance, ffmpeg,
+                    input_durations[index], update, channels=channels,
+                )
 
-                # Wait for all encodings to complete with progress tracking
-                completed_count = 0
-                total_files = len(futures)
-                for future in concurrent.futures.as_completed(futures):
-                    try:
-                        future.result()
-                        encoded_files.append(futures[future])
-                        completed_count += 1
-                        logging.info(f"Encoded: {futures[future].name} ({completed_count}/{total_files})")
-                    except Exception as e:
-                        logging.error(f"Failed to encode {futures[future]}: {e}")
-                        raise
+            max_workers = min(len(input_files), max(1, (os.cpu_count() or 2) - 1))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [executor.submit(encode, index, file) for index, file in enumerate(input_files)]
+                for future in futures:
+                    future.result()
 
-            encode_time = time.time() - encode_start
-            logging.info(f"Parallel encoding completed in {encode_time:.2f} seconds")
-            parallel_success = True
+            # An explicit concat duration makes each marker land on its input boundary.
+            durations = [audio_info(file)[0] for file in encoded]
+            concat_file = work / "audio.txt"
+            chapter_file = work / "chapters.txt"
+            cursor = 0.0
+            with concat_file.open("w", encoding="utf-8", newline="\n") as concat, chapter_file.open("w", encoding="utf-8", newline="\n") as tags:
+                tags.write(";FFMETADATA1\n")
+                for index, (file, duration, chapter) in enumerate(zip(encoded, durations, chapter_metadata), start=1):
+                    concat.write(f"file '{file.name}'\nduration {duration:.6f}\n")
+                    title = str(chapter.get("title") or f"Chapter {index}").replace("\r", " ").replace("\n", " ")
+                    # FFmetadata treats a backslash immediately before a newline as continuation.
+                    if title.endswith(chr(92)):
+                        title += " "
+                    title = "".join("\\" + char if char in "\\=;#" else char for char in title)
+                    start_ms = round(cursor * 1000)
+                    cursor += duration
+                    tags.write(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={start_ms}\nEND={round(cursor * 1000)}\ntitle={title}\n")
 
-            # Sort encoded files to maintain order
-            encoded_files.sort(key=lambda x: int(x.stem.split('_')[1]))
-
-            # Create concat list file with encoded AAC files using absolute paths
-            list_file = output_path.with_suffix(".concat.txt")
-            with list_file.open("w", encoding="utf-8") as handle:
-                for file_path in encoded_files:
-                    handle.write(f"file '{file_path.absolute().as_posix()}'\n")
-
-            # Verify encoded files exist and log their sizes
-            for file_path in encoded_files:
-                if file_path.exists():
-                    size = file_path.stat().st_size
-                    logging.info(f"Encoded file: {file_path.name} - Size: {size} bytes")
-                else:
-                    logging.error(f"Encoded file missing: {file_path.name}")
-
-            # Log concat list contents
-            logging.info(f"Concat list contents:")
-            with list_file.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    logging.info(f"  {line.strip()}")
-
-            logging.info(f"Concat list created with {len(encoded_files)} encoded files")
-
-        except Exception as e:
-            logging.warning(f"Parallel encoding failed, falling back to sequential: {e}")
-            parallel_success = False
-            # Cleanup failed temp files
-            if temp_dir.exists():
-                import shutil
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            temp_dir.mkdir(exist_ok=True)
-
-            # Fallback to original concat list with original files
-            list_file = output_path.with_suffix(".concat.txt")
-            with list_file.open("w", encoding="utf-8") as handle:
-                for file_path in input_files:
-                    handle.write(f"file '{Path(file_path).absolute().as_posix()}'\n")
-
-            logging.info(f"Concat list created with {len(input_files)} original files")
-
-        # Build ffmpeg command for final merge
-        # Use copy codec when parallel encoding succeeds (concat protocol handles this correctly)
-        if parallel_success:
+            result_file = work / "book.m4b"
+            command = [
+                ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
+                "-f", "concat", "-safe", "0", "-i", concat_file.name,
+                "-f", "ffmetadata", "-i", chapter_file.name,
+            ]
+            if cover_art_path:
+                command.extend(["-i", _win_long_path(Path(cover_art_path).resolve())])
             if acx_compliance:
-                # loudnorm, aresample, and alimiter already applied during parallel encoding
-                # Only add noise floor in final merge (requires re-encoding due to amix)
-                codec_args = ["-c:a", "aac", "-b:a", f"{bitrate_kbps}k"]
-                filter_args = [
+                command.extend([
                     "-filter_complex",
-                    (
-                        "anoisesrc=r=44100:color=white:amplitude=0.000316[noise];"
-                        "[0:a][noise]amix=inputs=2:weights=1 0.000316:normalize=0:duration=shortest[out]"
-                    ),
-                    "-map", "[out]",
-                ]
+                    "anoisesrc=r=44100:color=white:amplitude=0.000316[noise];"
+                    "[0:a][noise]amix=inputs=2:weights=1 0.000316:normalize=0:duration=shortest[out]",
+                    "-map", "[out]", "-c:a", "aac", "-b:a", f"{bitrate_kbps}k",
+                ])
             else:
-                codec_args = ["-c:a", "copy"]
-                filter_args = ["-map", "0:a"]
-        else:
-            # Re-encode needed: parallel failed
-            codec_args = ["-c:a", "aac", "-b:a", f"{bitrate_kbps}k"]
-            filter_args = []
+                command.extend(["-map", "0:a:0", "-c:a", "copy"])
+            if cover_art_path:
+                command.extend(["-map", "2:v:0", "-c:v", "mjpeg", "-disposition:v", "attached_pic"])
+            # FFmpeg's automatic timescale can overflow the QuickTime track on long chapters.
+            command.extend(["-map_metadata", "1", "-map_chapters", "1", "-movie_timescale", "1000",
+                            "-movflags", "+faststart", "-f", "mp4", "-y", result_file.name])
 
-            if acx_compliance:
-                # Full ACX processing in sequential mode
-                filter_args = [
-                    "-filter_complex",
-                    (
-                        "[0:a]loudnorm=I=-19:TP=-3.5:LRA=7:print_format=none,"
-                        "alimiter=level_in=1:level_out=1:limit=0.708:attack=5:release=50:level=disabled,"
-                        "aresample=44100[main];"
-                        "anoisesrc=r=44100:color=white:amplitude=0.000316[noise];"
-                        "[main][noise]amix=inputs=2:weights=1 0.000316:normalize=0:duration=shortest[out]"
-                    ),
-                    "-map", "[out]",
-                ]
-            else:
-                # Without ACX compliance, map audio directly
-                filter_args = ["-map", "0:a"]
+            report(0.5)
+            # A diagnostics file can fill without blocking the FFmpeg progress pipe.
+            with tempfile.TemporaryFile() as errors:
+                with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, stderr=errors, text=True) as process:
+                    for line in process.stdout:
+                        if line.startswith("out_time_us="):
+                            value = line.partition("=")[2].strip()
+                            if value.isdigit():
+                                report(0.5 + 0.45 * min(int(value) / 1_000_000 / cursor, 1.0))
+                    if process.wait():
+                        end = errors.seek(0, os.SEEK_END)
+                        errors.seek(max(0, end - 8192))
+                        raise RuntimeError(f"FFmpeg could not build M4B: {errors.read().decode('utf-8', 'replace').strip()}")
 
-        # Calculate cumulative durations for chapter markers.
-        # When parallel encoding succeeded, measure from the encoded AAC files
-        # (the files actually being concatenated) to avoid cumulative drift from
-        # AAC encoder priming frames causing chapter markers to overshoot.
-        duration_source_files = encoded_files if (parallel_success and encoded_files) else input_files
-        cumulative_time = 0
-        chapter_durations = []
-        for source_file in duration_source_files:
-            try:
-                from pydub.utils import mediainfo
-                info = mediainfo(str(source_file))
-                duration = float(info.get('duration', 0))
-                chapter_durations.append(duration)
-                cumulative_time += duration
-            except Exception as e:
-                logging.warning(f"Could not get duration for {source_file}: {e}")
-                chapter_durations.append(0)
-                cumulative_time += 0
-
-        # Step 1: Create M4B without chapter markers using ffmpeg concat demuxer.
-        # We use "-f concat -safe 0 -i list_file" rather than the "concat:a|b|c"
-        # protocol to avoid Windows MAX_PATH / command-line length limits.
-        # The list_file was already written above with absolute POSIX paths.
-        cmd = [
-            ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "0",  # Auto-detect optimal thread count for multi-core utilization
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            _win_long_path(list_file),
-        ]
-
-        # Add cover art if provided
-        if cover_art_path and os.path.exists(cover_art_path):
-            cmd.extend(["-i", _win_long_path(cover_art_path)])
-
-        # Add filter_args (includes audio mapping via -map or -filter_complex)
-        cmd.extend(filter_args)
-
-        # Map cover art from second input if provided
-        if cover_art_path and os.path.exists(cover_art_path):
-            cmd.extend(["-map", "1:v"])
-
-        # Add cover art codec if provided
-        if cover_art_path and os.path.exists(cover_art_path):
-            cmd.extend(["-c:v", "mjpeg", "-disposition:v", "attached_pic"])
-
-        cmd.extend([
-            *codec_args,
-            "-f",
-            "mp4",
-            "-movflags",
-            "+faststart",  # Optimizes for streaming
-            "-y",
-            _win_long_path(output_path),
-        ])
-
-        logging.info(f"Step 1: Creating M4B without chapter markers")
-        logging.info(f"FFmpeg command: {' '.join(str(item) for item in cmd)}")
-        if progress_callback:
-            try:
-                progress_callback(0.5)  # Start of merge phase
-            except Exception:
-                pass
-
-        import subprocess
-        # Run FFmpeg with progress tracking
-        cmd_with_progress = cmd[:2] + ["-progress", "pipe:1", "-nostats", "-loglevel", "info"] + cmd[2:]
-        cmd_with_progress = [str(item) for item in cmd_with_progress]
-        process = subprocess.Popen(
-            cmd_with_progress,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            universal_newlines=True
-        )
-        
-        # Parse progress output
-        while True:
-            line = process.stdout.readline()
-            if not line and process.poll() is not None:
-                break
-            if line:
-                line = line.strip()
-                if line.startswith("out_time_ms="):
-                    # Parse time progress (in microseconds)
-                    try:
-                        time_ms = int(line.split("=")[1])
-                        # Estimate progress based on time (assuming ~7 hours total)
-                        # This is rough estimation since we don't know exact duration beforehand
-                        # 50-75% range for step 1
-                        estimated_seconds = time_ms / 1_000_000
-                        max_estimated = 7 * 3600  # 7 hours in seconds
-                        progress = 0.5 + min((estimated_seconds / max_estimated) * 0.2, 0.2)
-                        if progress_callback:
-                            try:
-                                progress_callback(progress)
-                            except Exception:
-                                pass
-                    except (ValueError, IndexError):
-                        pass
-        
-        stderr_output = process.stderr.read()
-        process.wait()
-        
-        logging.info(f"FFmpeg stderr: {stderr_output}")
-        if process.returncode != 0:
-            logging.error("ffmpeg M4B merge failed: %s", stderr_output.strip())
-            raise RuntimeError(f"ffmpeg M4B merge failed: {stderr_output.strip()}")
-
-        # Step 2: Add chapter markers to the created M4B file
-        # Use short fixed names for temp files — ffmpeg does not support the
-        # \\?\ extended-length prefix as an -i argument on Windows, so we must
-        # keep these paths short enough to never need that prefix.
-        metadata_file = output_path.parent / "m4b_chapters.txt"
-        temp_output = output_path.parent / "m4b_temp.m4b"
-        with metadata_file.open("w", encoding="utf-8") as mf:
-            mf.write(";FFMETADATA1\n")
-            current_time = 0
-            for idx, chapter in enumerate(chapter_metadata):
-                title = chapter.get("title", f"Chapter {idx + 1}")
-                # Use cumulative time as start time (position in merged file)
-                start_time = current_time
-                # Calculate end time based on this chapter's duration
-                if idx < len(chapter_durations) and chapter_durations[idx] > 0:
-                    end_time = current_time + chapter_durations[idx]
-                else:
-                    # Last chapter - use a large end time (ffmpeg will adjust to actual duration)
-                    end_time = start_time + 9999999
-                # FFmpeg chapter metadata format
-                mf.write("[CHAPTER]\n")
-                mf.write(f"TIMEBASE=1/1000\n")
-                mf.write(f"START={int(start_time * 1000)}\n")
-                mf.write(f"END={int(end_time * 1000)}\n")
-                mf.write(f"title={title}\n")
-                # Update cumulative time for next chapter
-                if idx < len(chapter_durations):
-                    current_time += chapter_durations[idx]
-
-        # Add metadata to existing M4B file
-        cmd_metadata = [
-            ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            _win_long_path(output_path),
-            "-i",
-            str(metadata_file),
-            "-map",
-            "0",
-            "-map_metadata",
-            "1",
-            "-c",
-            "copy",  # Copy streams without re-encoding
-            "-y",
-            str(temp_output),
-        ]
-
-        logging.info(f"Step 2: Adding chapter markers to M4B")
-        logging.info(f"FFmpeg command: {' '.join(cmd_metadata)}")
-        if progress_callback:
-            try:
-                progress_callback(0.75)  # Start of metadata phase
-            except Exception:
-                pass
-
-        # Run FFmpeg with progress tracking for metadata addition
-        cmd_metadata_with_progress = cmd_metadata[:2] + ["-progress", "pipe:1", "-nostats", "-loglevel", "info"] + cmd_metadata[2:]
-        process_metadata = subprocess.Popen(
-            cmd_metadata_with_progress,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            universal_newlines=True
-        )
-        
-        # Parse progress output for metadata step
-        while True:
-            line = process_metadata.stdout.readline()
-            if not line and process_metadata.poll() is not None:
-                break
-            if line:
-                line = line.strip()
-                if line.startswith("out_time_ms="):
-                    # Parse time progress (in microseconds)
-                    try:
-                        time_ms = int(line.split("=")[1])
-                        # Estimate progress based on time (assuming ~7 hours total)
-                        # 75-95% range for step 2
-                        estimated_seconds = time_ms / 1_000_000
-                        max_estimated = 7 * 3600  # 7 hours in seconds
-                        progress = 0.75 + min((estimated_seconds / max_estimated) * 0.2, 0.2)
-                        if progress_callback:
-                            try:
-                                progress_callback(progress)
-                            except Exception:
-                                pass
-                    except (ValueError, IndexError):
-                        pass
-        
-        stderr_metadata = process_metadata.stderr.read()
-        process_metadata.wait()
-        
-        logging.info(f"FFmpeg stderr: {stderr_metadata}")
-        
-        if process_metadata.returncode != 0:
-            logging.warning("Failed to add chapter metadata: %s", stderr_metadata.strip())
-            # Continue without chapter markers if this fails
-        else:
-            # Replace original file with metadata-enhanced version
-            import shutil
-            shutil.move(str(temp_output), str(output_path))
-            logging.info("Chapter markers added successfully")
-
-        if progress_callback:
-            try:
-                progress_callback(1.0)
-            except Exception:
-                pass
-
-        logging.info(f"M4B export complete: {output_path}")
-
-        # Cleanup temp files
-        try:
-            if list_file and list_file.exists():
-                list_file.unlink()
-            if metadata_file and metadata_file.exists():
-                metadata_file.unlink()
-            # Cleanup temp directory with encoded AAC files
-            if temp_dir.exists():
-                import shutil
-                shutil.rmtree(temp_dir, ignore_errors=True)
-        except Exception as e:
-            logging.warning(f"Error cleaning up temp files: {e}")
-
+            markers = probe(result_file, "chapter=start_time,end_time:chapter_tags=title").get("chapters", [])
+            if len(markers) != len(chapter_metadata) or any(
+                float(marker["end_time"]) <= float(marker["start_time"]) or not marker.get("tags", {}).get("title")
+                for marker in markers
+            ):
+                raise RuntimeError("FFmpeg did not write valid chapter markers to the M4B")
+            result_file.replace(output_path)
+        report(1.0)
         return str(output_path)
 
 

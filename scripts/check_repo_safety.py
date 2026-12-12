@@ -22,6 +22,8 @@ SECRET_CONFIG_KEYS = {
     "breeze_api_key",
     "atlas_cloud_api_key",
     "openrouter_api_key",
+    "fish_audio_api_key",
+    "fish_audio_openrouter_api_key",
     "azure_speech_key",
     "elevenlabs_api_key",
     "openai_tts_api_key",

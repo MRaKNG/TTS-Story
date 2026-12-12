@@ -55,6 +55,8 @@ def with_directed_presets(presets):
         ("strict-book-conversion-v2-directed-backup-20260911",
          "Strict Book Conversion V2 - Directed (Backup 2026-09-11)",
          "backups/strict-book-conversion-v2-directed-20260911.txt"),
+        ("strict-book-conversion-v4-opening-ru", "Strict Book Conversion V4 - Opening Tags (RU)",
+         "strict-book-conversion-v4-opening-ru.txt"),
         ("strict-book-conversion-v3-directed", "Strict Book Conversion V3 - Directed",
          "strict-book-conversion-v3-directed.txt"),
     ):

@@ -68,3 +68,23 @@ def test_process_full_normalizes_opted_in_response(monkeypatch):
     result = response.get_json()['result_text']
     assert OUTPUT_MARKER not in result
     assert TextProcessor().parse_speaker_segments(result)[0]['text'] == 'Hello.'
+
+
+def test_process_section_locates_a_speaker_without_direction(monkeypatch):
+    import app as application
+
+    text = 'Opening sentence.\nThis next sentence belongs to Alice.'
+    monkeypatch.setattr(application, 'load_config', lambda: {'llm_provider': 'local'})
+    monkeypatch.setattr(application, '_run_llm_prompt_with_failover', lambda *args, **kwargs: (
+        OUTPUT_MARKER + '\n[direction]Calm.[/direction]\n[narrator]Opening sentence.\n'
+        '[alice]This next sentence belongs to Alice.',
+        {'id': 'test', 'provider': 'local'}, []))
+    response = application.app.test_client().post('/api/gemini/process-section', json={
+        'content': text, 'prompt_override': FORMAT_MARKER,
+    })
+    assert response.status_code == 400
+    data = response.get_json()
+    assert data['error'] == 'Speaker [alice] has no preceding direction.'
+    assert data['opening_tag_error']['line'] == 4
+    assert data['opening_tag_error']['anchor'] == 'This next sentence belongs to Alice.'
+    assert '[alice]This next sentence belongs to Alice.' in data['opening_tag_error']['responseText']

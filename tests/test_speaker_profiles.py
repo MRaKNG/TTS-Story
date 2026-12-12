@@ -112,11 +112,11 @@ def test_qwen_instruction_uses_voice_fields_not_narrative_profile():
     assert instruction.startswith("ADULT FEMALE VOICE")
     assert "Warm, focused alto" in instruction
     assert "ruthless antagonist" not in instruction
-    assert language == "English"
+    assert language == "Auto"
 
 
 def test_qwen_instruction_removes_conflicting_negative_phrases():
-    instruction, _ = _build_qwen_voice_design_instruction({
+    instruction, language = _build_qwen_voice_design_instruction({
         "gender": "Male",
         "required_gender": True,
         "voice_design_prompt": "Mature baritone, never childlike, not theatrical, calm pace",
@@ -125,6 +125,7 @@ def test_qwen_instruction_removes_conflicting_negative_phrases():
     assert instruction.startswith("ADULT MALE VOICE")
     assert "never childlike" not in instruction.lower()
     assert "not theatrical" not in instruction.lower()
+    assert language == "Russian"
 
 
 def test_breeze_instruction_preserves_full_500_character_capacity_and_suffix():
@@ -236,6 +237,7 @@ def test_all_voice_design_candidates_use_the_standard_inflection_passage():
     javascript = (PROJECT_ROOT / "static" / "js" / "main.js").read_text(encoding="utf-8")
 
     assert "VOICE_DESIGN_STANDARD_PREVIEW_TEXT" in javascript
+    assert app_module.QWEN_VOICE_DESIGN_PREVIEW_TEXT in javascript
     assert "With this line of text, you will always know exactly where I stand" in javascript
     assert "return VOICE_DESIGN_STANDARD_PREVIEW_TEXT" in javascript
     assert 'data-role="speaker-voice-preview-text" rows="2" readonly' in javascript
@@ -267,7 +269,7 @@ def test_speaker_properties_offers_single_profile_generation():
     assert 'data-role="speaker-voice-design-prompt"' in javascript
     assert "generateAndSaveVoiceCandidates" in javascript
     assert "voice_type: voiceType" in javascript
-    assert "language: 'English'" in javascript
+    assert "language: engine === 'breeze' ? 'English' : 'Russian'" in javascript
     assert "const instruct = description" not in javascript
     assert "function buildLocalVoiceDesignPrompt" in javascript
     assert "voice_design_prompt: buildLocalVoiceDesignPrompt(name, voice" in javascript
@@ -300,6 +302,7 @@ def test_qwen_voice_generation_controls_require_optional_engine_installation(mon
     assert "qwen3_voice_design_available" in javascript
     assert "window.voiceDesignEngineAvailable?.(engine) !== true" in voice_manager
 
+    monkeypatch.setattr(app_module, "load_config", lambda: {"qwen3_voice_design_backend": "default"})
     monkeypatch.setattr(app_module, "isolated_engine_available", lambda _engine: False)
     client = app_module.app.test_client()
     health = client.get("/api/health").get_json()
@@ -519,8 +522,11 @@ def test_voice_design_frontend_detects_stale_backend_and_non_json_errors():
 
 def test_voice_design_preview_text_is_padded_to_a_ten_second_target():
     padded = app_module._ensure_voice_design_preview_length("A short line.")
+    russian = app_module._ensure_voice_design_preview_length("Короткая реплика.", "russian")
 
     assert len(padded.split()) >= app_module.MIN_VOICE_DESIGN_PREVIEW_WORDS
+    assert len(russian.split()) >= app_module.MIN_VOICE_DESIGN_PREVIEW_WORDS
+    assert not re.search(r"[a-z]", russian, re.IGNORECASE)
     assert app_module.MIN_VOICE_DESIGN_PREVIEW_SECONDS == 10.0
     assert app_module.MIN_VOICE_DESIGN_PREVIEW_WORDS == 40
 
@@ -573,10 +579,84 @@ def test_voice_design_casting_uses_conservative_sampling(monkeypatch):
     assert result["sampling_parameters"] == app_module.VOICE_DESIGN_CASTING_GENERATION
 
 
+def test_voice_design_rocm_uses_its_own_runtime(monkeypatch, tmp_path):
+    runtime = tmp_path / ".venv-rocm"
+    python = runtime / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    config = {"qwen3_voice_design_backend": "rocm", "qwen3_custom_device": "cpu"}
+    monkeypatch.setattr(app_module, "_qwen_voice_design_rocm_python", lambda: python)
+    monkeypatch.setattr(app_module, "isolated_engine_available", lambda _engine: False)
+    monkeypatch.setattr(app_module, "load_config", lambda: config)
+    monkeypatch.setattr(app_module, "_enqueue_qwen3_voice_design_task", lambda *_args: "rocm-job")
+    client = app_module.app.test_client()
+
+    preview = {"text": "This is a VoiceDesign test."}
+    assert client.post("/api/qwen3/voice-design/preview", json=preview).status_code == 400
+    (runtime / ".rocm_ready").touch()
+    health = client.get("/api/health").get_json()
+    assert health["qwen3_voice_design_available"] is True
+    assert health["qwen3_available"] is False
+    assert client.post("/api/qwen3/voice-design/preview", json=preview).status_code == 202
+
+    def fake_worker(payload):
+        assert payload["device"] == "rocm"
+        app_module.sf.write(payload["output_path"], [0.0] * (24_000 * 11), 24_000)
+        return {"backend": "rocm", "gpu_name": "AMD Radeon"}
+
+    monkeypatch.setattr(app_module, "_run_isolated_qwen_voice_design", fake_worker)
+    monkeypatch.setattr(app_module, "_apply_voice_design_cleanup", lambda audio, _rate: audio)
+    assert app_module._generate_voice_design_preview(preview, config)["backend"] == "rocm"
+
+
 def test_voice_design_casting_caps_runaway_codec_generation():
     assert app_module.MAX_VOICE_DESIGN_PREVIEW_TOKENS == 768
     assert app_module.VOICE_DESIGN_CASTING_GENERATION["max_new_tokens"] == 768
     assert app_module.MAX_VOICE_DESIGN_PREVIEW_SECONDS == 45.0
+
+
+def test_qwen_batch_preview_preserves_order_and_retries_only_the_short_result(monkeypatch):
+    calls = []
+
+    def fake_worker(request):
+        inputs = request.get("items") or [request]
+        calls.append((request["seed"], [item["instruct"] for item in inputs]))
+        for item in inputs:
+            seconds = 2 if len(inputs) > 1 and item["instruct"] == "Deep voice" else 11
+            app_module.sf.write(item["output_path"], [0.0] * (24_000 * seconds), 24_000)
+        return {"backend": "rocm", "cuda_peak_allocated_mb": 5300}
+
+    monkeypatch.setattr(app_module, "_run_isolated_qwen_voice_design", fake_worker)
+    monkeypatch.setattr(app_module, "_apply_voice_design_cleanup", lambda audio, _rate: audio)
+    monkeypatch.setattr(app_module, "_cleanup_qwen_voice_design_generation", lambda **_kwargs: None)
+    monkeypatch.setattr(app_module, "_persist_job_state", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_qwen_voice_design_runtime_error", lambda _config: "")
+    monkeypatch.setattr(app_module, "start_worker_thread", lambda: None)
+    monkeypatch.setattr(app_module, "job_queue", app_module.queue.Queue())
+    client = app_module.app.test_client()
+    url = "/api/qwen3/voice-design/preview"
+    assert client.post(url, json={"items": [{}] * 5}).status_code == 400
+    response = client.post(url, json={"items": [
+        {"instruct": "Soft voice", "seed": 12},
+        {"voice_type": "Missing gender", "seed": 30},
+        {"instruct": "Deep voice", "seed": 40},
+        {"instruct": "Bright voice", "seed": 50},
+    ]})
+    assert response.status_code == 202
+    task_id = response.get_json()["job_id"]
+    try:
+        app_module.process_qwen3_voice_design_preview_task(app_module.job_queue.get_nowait())
+        task = client.get(f"/api/qwen3/voice-design/tasks/{task_id}").get_json()
+        assert task["status"] == "completed"
+        soft, invalid, deep, bright = task["result"]["items"]
+        assert calls == [(12, ["Soft voice", "Deep voice", "Bright voice"]), (41, ["Deep voice"])]
+        assert "explicit Male" in invalid["error"]
+        assert soft["batch"] == {"seed": 12, "size": 3, "index": 0}
+        assert deep["attempts"] == 2 and "batch" not in deep
+        assert bright["batch"]["index"] == 2 and bright["task_id"] == task_id
+        assert all(item["audio_base64"] for item in (soft, deep, bright))
+    finally:
+        app_module.jobs.pop(task_id, None)
 
 
 def test_voice_design_preview_retries_with_a_new_seed(monkeypatch):

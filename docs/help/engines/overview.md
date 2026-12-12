@@ -30,6 +30,7 @@ Ready local engines can be removed from the same panel. **Remove engine** remove
 | Azure AI Speech | Cloud | Voices discovered from an Azure region | Supported production cloud speech, styles, roles, and SSML prosody | Azure account, key, region, and usage billing |
 | Edge TTS | Cloud, experimental | Microsoft's current consumer voice catalog | No-key testing and personal use | Unofficial service with no availability guarantee |
 | ElevenLabs | Cloud | Voices and models available to the account | Polished hosted voices and continuity | API key, quota, subscription limits, and character cost |
+| Fish Audio | Cloud | Voice IDs or local samples with exact transcripts | S3 Pro Free and other Fish Audio models | Inline cloning and per-passage direction |
 | OpenAI-compatible TTS | Cloud or compatible endpoint | Provider voice IDs | OpenAI speech models or another compatible service | Voice cloning is not part of the standard OpenAI speech request |
 | LocalAI TTS | Self-hosted service | LocalAI voices, saved profiles, or transcript-ready TTS-Story prompts when supported | Reuse models already deployed in LocalAI without a duplicate TTS-Story install | Hardware, model support, and reliability belong to the LocalAI host |
 
@@ -39,7 +40,7 @@ OmniVoice Design is available through [Voices → Voice creation](help:voice-cre
 
 - **Easiest CPU choices:** KittenTTS, Pocket TTS Preset, and Kokoro. Kokoro can also use CUDA.
 - **GPU-focused local choices:** Chatterbox Turbo, VoxCPM 1.5, Qwen3-TTS, OmniVoice, IndexTTS, Dot.TTS, Audio8 TTS, and Breeze TTS 2. Some adapters permit CPU selection, but large-model generation can be impractically slow. Breeze requires NVIDIA CUDA in its official runtime.
-- **Cloud and remote choices:** the two Replicate engines, Azure Speech, Edge TTS, ElevenLabs, OpenAI-compatible TTS, and LocalAI use another service endpoint. No TTS inference GPU is required on the TTS-Story host, although a LocalAI server on the same computer still shares that computer's resources.
+- **Cloud and remote choices:** the two Replicate engines, Azure Speech, Edge TTS, ElevenLabs, Fish Audio, OpenAI-compatible TTS, and LocalAI use another service endpoint. No TTS inference GPU is required on the TTS-Story host, although a LocalAI server on the same computer still shares that computer's resources.
 - **Private after download:** local engines keep manuscript and generated speech on this computer. Initial installation, model downloads, and optional model updates still contact package or model hosts.
 - **Cloud boundary:** cloud engines send the text being spoken to the provider. Cloning engines also send their reference audio when the provider performs synthesis.
 

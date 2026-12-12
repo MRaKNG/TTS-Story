@@ -45,7 +45,7 @@ def test_callback_order_maps_to_original_speech_and_preserves_pauses(monkeypatch
     monkeypatch.setattr(app_module, "_persist_job_state", lambda *a, **k: None)
     monkeypatch.setattr(app_module, "_create_text_processor_for_engine", lambda *a: SimpleNamespace(
         process_text=lambda text: segments))
-    monkeypatch.setattr(app_module, "split_text_into_book_sections", lambda *a: {
+    monkeypatch.setattr(app_module, "_audio_sections", lambda *a: {
         "sections": [{"title": "Chapter 1", "content": "test"}]})
     monkeypatch.setattr(app_module, "get_tts_engine", lambda *a, **k: Engine())
     monkeypatch.setattr(app_module, "_merge_review_job", lambda _id, entry, manifest: entry.update(status="completed"))

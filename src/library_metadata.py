@@ -115,7 +115,7 @@ def can_reuse_active_review_job(
     if not stored_job_dir or not expected_job_dir:
         return False
     regen_tasks = job_entry.get("regen_tasks") or {}
-    if not any(
+    if not job_entry.get("review_fx_active") and not any(
         isinstance(task, Mapping) and task.get("status") in {"queued", "running"}
         for task in regen_tasks.values()
     ):

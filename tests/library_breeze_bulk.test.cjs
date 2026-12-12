@@ -44,12 +44,16 @@ for (const engine of ['breeze_tts_2', 'breeze_api']) {
             document: { createElement: () => ({ dataset: {}, style: {} }), getElementById: () => ({}), querySelector: () => null },
             updateLocalAIManualFields() {}, getMinDuration: () => 0,
             libraryVoiceFilters: {}, libraryVoiceMap: voiceMap, libraryChunkVoiceOverrides: {},
+            libraryReviewRequestToken: 0, libraryBulkRegenWatcher: null,
+            startLibraryBulkRegenWatcher() {},
             getLibraryLanguageDisplayName: v => v,
             getVoicePromptsCached: async () => ({ success: true, prompts: [{ path: 'sample.wav', display: 'My sample', transcript: 'Preview words.', duration_seconds: 12 }] }),
             fetch: async (url, options) => {
                 if (url === '/api/breeze-api/catalog') return { ok: true, json: async () => ({ success: true, voices: [{ voice_id: 'remote-id', name: 'Remote' }] }) };
-                requests.push(JSON.parse(options.body));
-                return { ok: true, json: async () => ({ success: true }) };
+                assert.equal(url, '/api/jobs/job/review/regen-batch');
+                const batch = JSON.parse(options.body).chunks;
+                requests.push(batch);
+                return { ok: true, json: async () => ({ success: true, chunk_ids: batch.map(request => request.chunk_id) }) };
             },
             setLibraryRecompileButtonState() {}, updateLibraryChunkStatus() {},
         });
@@ -59,21 +63,26 @@ for (const engine of ['breeze_tts_2', 'breeze_api']) {
         await context.populateBulkVoiceSelect(select, 'narrator', engine);
         assert.ok(select.options.some(v => v.value === 'sample.wav'));
         assert.equal(voiceMap.get('sample.wav').transcript, 'Preview words.');
-        const regenStart = source.indexOf('async function triggerBulkSpeakerRegen(');
-        const regenEnd = source.indexOf('\nasync function ', regenStart + 1);
+        const regenStart = source.indexOf('function buildBulkSpeakerRegenRequests(');
+        const regenEnd = source.indexOf('async function triggerLibraryChunkRegen(', regenStart);
         vm.runInContext(source.slice(regenStart, regenEnd), context);
         const button = { closest: () => card };
-        await context.triggerBulkSpeakerRegen('job', 'narrator', [{ id: 'one', speaker: 'narrator', text: 'Hello.' }], engine, button, { skipRestore: true });
-        assert.equal(requests[0].engine, engine);
-        assert.equal(requests[0].voice.audio_prompt_path, 'sample.wav');
-        assert.equal(requests[0].voice.extra.prompt_text, 'Preview words.');
+        await context.triggerBulkSpeakerRegen('job', 'narrator', [
+            { id: 'one', speaker: 'narrator', text: 'Hello.' },
+            { id: 'two', speaker: 'narrator', text: 'There.' },
+        ], engine, button, { skipRestore: true });
+        assert.equal(requests.length, 1);
+        assert.deepEqual(requests[0].map(request => request.chunk_id), ['one', 'two']);
+        assert.equal(requests[0][0].engine, engine);
+        assert.equal(requests[0][0].voice.audio_prompt_path, 'sample.wav');
+        assert.equal(requests[0][0].voice.extra.prompt_text, 'Preview words.');
         if (engine === 'breeze_api') {
             assert.ok(select.options.some(v => v.value === 'remote-id'));
             select.value = 'remote-id';
             await context.triggerBulkSpeakerRegen('job', 'narrator', [{ id: 'two', speaker: 'narrator', text: 'Hello.' }], engine, button, { skipRestore: true });
-            assert.equal(requests[1].voice.voice, 'remote-id');
-            assert.equal(requests[1].voice.audio_prompt_path, undefined);
-            assert.equal(requests[1].voice.lang_code, '');
+            assert.equal(requests[1][0].voice.voice, 'remote-id');
+            assert.equal(requests[1][0].voice.audio_prompt_path, undefined);
+            assert.equal(requests[1][0].voice.lang_code, '');
         }
     });
 }

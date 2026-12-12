@@ -1327,6 +1327,7 @@ function toggleEngineSettingsSections(engineName) {
         'edge_tts': 'edge-tts',
         'elevenlabs': 'elevenlabs',
         'openai_tts': 'openai-tts',
+        'fish_audio': 'fish-audio',
         'gemini_tts': 'gemini-tts',
         'gemini_tts_lite': 'gemini-tts',
         'localai_tts': 'localai-tts'
@@ -1609,6 +1610,7 @@ function setupSettingsListeners() {
     setupLlmProviderHandlers();
     setupOmniVoicePerformancePreset();
     setupSaveProviderButtons();
+    setupFishAudioSettings();
 }
 
 // "Save provider" in each cloud engine panel saves the whole settings form
@@ -1628,6 +1630,155 @@ function setupSaveProviderButtons() {
             }
         });
     });
+}
+
+const fishAudioSettingDefaults = {
+    fish_audio_provider: 'native',
+    fish_audio_base_url: 'https://api.fish.audio',
+    fish_audio_model: 's3-pro-free',
+    fish_audio_format: 'wav',
+    fish_audio_speed: 1,
+    fish_audio_max_parallel: 1,
+    fish_audio_timeout: 120,
+    fish_audio_max_retries: 2,
+    fish_audio_default_voice: '',
+    fish_audio_free_only: true,
+    fish_audio_paid_model_ack: '',
+};
+
+function fishField(name) {
+    return document.getElementById('fish-audio-' + name);
+}
+
+function selectedFishModel() {
+    return fishField('model').value === 'custom' ? fishField('custom-model').value.trim() : fishField('model').value;
+}
+
+function fishPaidModelAcknowledgement() {
+    const model = selectedFishModel();
+    return fishField('provider').value === 'openrouter' ? 'openrouter:' + model : model;
+}
+
+function updateFishModelControls() {
+    const openRouter = fishField('provider').value === 'openrouter';
+    for (const option of fishField('model').querySelectorAll('[data-fish-native-only]')) {
+        option.hidden = openRouter;
+        option.disabled = openRouter;
+    }
+    if (fishField('model').selectedOptions[0]?.disabled) {
+        fishField('model').value = fishAudioSettingDefaults.fish_audio_model;
+    }
+    for (const field of ['native-url-field', 'native-key-field', 'format-field']) {
+        fishField(field).hidden = openRouter;
+    }
+    fishField('openrouter-key-field').hidden = !openRouter;
+    fishField('native-billing-note').hidden = openRouter;
+    const model = selectedFishModel();
+    const freeOnly = fishField('free-only').checked;
+    const mayCharge = model !== 's3-pro-free' && model !== 's2.1-pro-free';
+    fishField('custom-model-field').hidden = fishField('model').value !== 'custom';
+    fishField('paid-warning').hidden = !mayCharge;
+    fishField('paid-ack').disabled = freeOnly || !mayCharge;
+    if (freeOnly || !mayCharge) fishField('paid-ack').checked = false;
+}
+
+function setupFishAudioSettings() {
+    if (!fishField('model')) return;
+    ['provider', 'model', 'custom-model', 'free-only'].forEach(name => fishField(name).addEventListener('input', () => {
+        fishField('paid-ack').checked = false;
+        updateFishModelControls();
+    }));
+    fishField('check').addEventListener('click', event => runFishAudioTest(event.currentTarget, false));
+    fishField('test').addEventListener('click', event => runFishAudioTest(event.currentTarget, true));
+}
+
+function applyFishAudioSettings(settings) {
+    if (!fishField('model')) return;
+    for (const [key, fallback] of Object.entries(fishAudioSettingDefaults)) {
+        const name = key.slice('fish_audio_'.length).replaceAll('_', '-');
+        if (key !== 'fish_audio_model' && key !== 'fish_audio_paid_model_ack' && key !== 'fish_audio_free_only') {
+            fishField(name).value = settings[key] ?? fallback;
+        }
+    }
+    const model = settings.fish_audio_model || fishAudioSettingDefaults.fish_audio_model;
+    const hasOption = Array.from(fishField('model').options).some(option => option.value === model && model !== 'custom');
+    fishField('model').value = hasOption ? model : 'custom';
+    fishField('custom-model').value = hasOption ? '' : model;
+    fishField('free-only').checked = settings.fish_audio_free_only !== false;
+    fishField('paid-ack').checked = settings.fish_audio_paid_model_ack === fishPaidModelAcknowledgement();
+    fishField('api-key').value = '';
+    fishField('api-key').placeholder = settings.fish_audio_key_configured ? 'Key configured' : 'Enter a Fish Audio API key';
+    fishField('clear-key').checked = false;
+    fishField('openrouter-api-key').value = '';
+    fishField('openrouter-api-key').placeholder = settings.fish_audio_openrouter_key_configured ? 'Key configured' : 'Enter an OpenRouter API key';
+    fishField('openrouter-clear-key').checked = false;
+    updateFishModelControls();
+}
+
+function collectFishAudioSettings() {
+    if (!fishField('model')) return {};
+    const settings = { ...fishAudioSettingDefaults };
+    for (const [key, fallback] of Object.entries(fishAudioSettingDefaults)) {
+        const name = key.slice('fish_audio_'.length).replaceAll('_', '-');
+        const control = fishField(name);
+        if (!control) continue;
+        settings[key] = typeof fallback === 'number'
+            ? (control.value === '' ? fallback : Number(control.value))
+            : control.value.trim();
+    }
+    settings.fish_audio_model = selectedFishModel();
+    settings.fish_audio_free_only = fishField('free-only').checked;
+    settings.fish_audio_paid_model_ack = fishField('paid-ack').checked ? fishPaidModelAcknowledgement() : '';
+    const key = fishField('api-key').value.trim();
+    if (key || fishField('clear-key').checked) settings.fish_audio_api_key = key;
+    const openRouterKey = fishField('openrouter-api-key').value.trim();
+    if (openRouterKey || fishField('openrouter-clear-key').checked) settings.fish_audio_openrouter_api_key = openRouterKey;
+    return settings;
+}
+
+async function runFishAudioTest(button, synthesize) {
+    const status = fishField('status');
+    const audio = fishField('test-audio');
+    if (synthesize) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.hidden = true;
+    }
+    const model = selectedFishModel();
+    const provider = fishField('provider').value;
+    const expectedProvider = {fish_audio_expected_provider: provider};
+    if (synthesize && !['s3-pro-free', 's2.1-pro-free'].includes(model)
+        && (fishField('free-only').checked || !fishField('paid-ack').checked)) {
+        status.textContent = 'Select the free model or confirm possible API charges before testing.';
+        return;
+    }
+    status.textContent = synthesize ? 'Generating the test clip with the saved provider settings...' : 'Checking the saved API key...';
+    button.disabled = true;
+    try {
+        const response = await fetch(synthesize ? '/api/preview' : '/api/fish-audio/test-connection', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(synthesize ? {
+                tts_engine: 'fish_audio',
+                ...expectedProvider,
+                fish_audio_expected_model: model,
+                fish_audio_expected_voice: fishField('default-voice').value.trim(),
+                text: fishField('test-text').value.trim(),
+                extra: {delivery_instruction: fishField('test-cue').value.trim()},
+            } : expectedProvider),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.error || 'Fish Audio request failed.');
+        if (synthesize) {
+            audio.src = 'data:audio/wav;base64,' + result.audio_base64;
+            audio.hidden = false;
+        }
+        status.textContent = synthesize ? 'Test clip ready.' : (provider === 'openrouter' ? 'OpenRouter accepted the API key.' : 'Fish Audio accepted the API key.');
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
 }
 
 function settingsNotify(message, type = 'info') {
@@ -2484,6 +2635,7 @@ function applySettings(settings) {
         'JBFqnCBsd6RMkjVDRZzb',
         'ElevenLabs voices'
     );
+    applyFishAudioSettings(settings);
     setElementValue('openai-tts-api-key', settings.openai_tts_api_key || '');
     setElementValue('openai-tts-base-url', settings.openai_tts_base_url || OPENAI_TTS_BASE_URL, OPENAI_TTS_BASE_URL);
     settingsOpenAITtsVerifiedModels = null;
@@ -2627,6 +2779,10 @@ function applySettings(settings) {
     const qwen3Device = document.getElementById('qwen3-custom-device');
     if (qwen3Device) {
         qwen3Device.value = settings.qwen3_custom_device || 'auto';
+    }
+    const qwen3VoiceDesignBackend = document.getElementById('qwen3-voice-design-backend');
+    if (qwen3VoiceDesignBackend) {
+        qwen3VoiceDesignBackend.value = settings.qwen3_voice_design_backend === 'rocm' ? 'rocm' : 'default';
     }
     const qwen3Dtype = document.getElementById('qwen3-custom-dtype');
     if (qwen3Dtype) {
@@ -3089,6 +3245,7 @@ async function saveSettings() {
         elevenlabs_similarity_boost: parseClampedFloat('elevenlabs-similarity-boost', 0.75),
         elevenlabs_style: parseClampedFloat('elevenlabs-style', 0),
         elevenlabs_use_speaker_boost: document.getElementById('elevenlabs-use-speaker-boost')?.checked ?? true,
+        ...collectFishAudioSettings(),
         openai_tts_api_key: document.getElementById('openai-tts-api-key')?.value || '',
         openai_tts_base_url: document.getElementById('openai-tts-base-url')?.value?.trim() || OPENAI_TTS_BASE_URL,
         openai_tts_model: document.getElementById('openai-tts-custom-model')?.value?.trim()
@@ -3151,6 +3308,7 @@ async function saveSettings() {
         qwen3_custom_model_id: document.getElementById('qwen3-custom-model-id').value,
         qwen3_chunk_size: parseInt(document.getElementById('qwen3-chunk-size')?.value, 10) || 500,
         qwen3_custom_device: document.getElementById('qwen3-custom-device').value,
+        qwen3_voice_design_backend: document.getElementById('qwen3-voice-design-backend')?.value || 'default',
         qwen3_custom_dtype: document.getElementById('qwen3-custom-dtype').value,
         qwen3_custom_attn_implementation: document.getElementById('qwen3-custom-attn').value,
         qwen3_custom_default_language: document.getElementById('qwen3-custom-language').value,
@@ -3309,6 +3467,10 @@ async function saveSettings() {
             if (remoteToken) {
                 try { sessionStorage.setItem('ttsStoryRemoteAdminToken', remoteToken); } catch (_) {}
             }
+            if (fishField('api-key')) {
+                fishField('api-key').value = '';
+                fishField('clear-key').checked = false;
+            }
             settingsNotify('Settings saved', 'success');
             window.refreshGeminiCatalogAfterSettingsSave?.();
             if (typeof loadOpenAITtsCatalog === 'function') void loadOpenAITtsCatalog(true);
@@ -3413,6 +3575,9 @@ async function resetSettings() {
         elevenlabs_similarity_boost: 0.75,
         elevenlabs_style: 0,
         elevenlabs_use_speaker_boost: true,
+        ...fishAudioSettingDefaults,
+        fish_audio_api_key: '',
+        fish_audio_openrouter_api_key: '',
         openai_tts_api_key: '',
         openai_tts_base_url: OPENAI_TTS_BASE_URL,
         openai_tts_model: 'gpt-4o-mini-tts',
@@ -3450,6 +3615,7 @@ async function resetSettings() {
         voxcpm_local_denoise: false,
         qwen3_custom_model_id: 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
         qwen3_custom_device: 'auto',
+        qwen3_voice_design_backend: 'default',
         qwen3_custom_dtype: 'bfloat16',
         qwen3_custom_attn_implementation: 'flash_attention_2',
         qwen3_custom_default_language: 'Auto',

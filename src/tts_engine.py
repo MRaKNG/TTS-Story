@@ -21,6 +21,7 @@ from .engines.azure_speech_engine import AzureSpeechEngine
 from .engines.edge_tts_engine import EdgeTTSEngine
 from .engines.elevenlabs_engine import ElevenLabsEngine
 from .engines.openai_tts_engine import OpenAITTSEngine
+from .engines.fish_audio_engine import FishAudioEngine
 from .engines.localai_tts_engine import LocalAITTSEngine
 from .engines.breeze_api_engine import BreezeAPIEngine
 from .engines.gemini_tts_engine import GeminiTTSEngine, GEMINI_TTS_MODELS
@@ -51,6 +52,7 @@ EngineRegistry: Dict[str, Type[TtsEngineBase]] = {
     "edge_tts": EdgeTTSEngine,
     "elevenlabs": ElevenLabsEngine,
     "openai_tts": OpenAITTSEngine,
+    "fish_audio": FishAudioEngine,
     "localai_tts": LocalAITTSEngine,
     "breeze_api": BreezeAPIEngine,
     **{name: GeminiTTSEngine for name in GEMINI_TTS_MODELS},

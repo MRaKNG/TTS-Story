@@ -534,6 +534,44 @@
     color: var(--st-red);
 }
 
+.queue-working-chapters {
+    margin-top: 1rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--st-border);
+}
+
+.queue-working-chapters h4 {
+    margin: 0 0 .65rem;
+}
+
+.queue-working-player {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .65rem;
+}
+
+.queue-working-player select,
+.queue-working-player audio {
+    max-width: 100%;
+}
+
+.queue-working-editor {
+    display: grid;
+    gap: .65rem;
+    max-width: 48rem;
+    margin-top: .75rem;
+}
+
+.queue-working-editor label {
+    display: grid;
+    gap: .35rem;
+}
+
+.queue-working-editor button {
+    justify-self: start;
+}
+
 #queue-tab .queue-full-details-btn {
     flex: none;
 }

@@ -24,6 +24,12 @@ The defaults are:
 
 Open [Settings → Engines](app:settings/qwen3), leave Device at `auto`, and use the default model IDs unless deliberately testing a compatible replacement.
 
+### AMD ROCm for VoiceDesign on Windows
+
+With a [compatible Radeon GPU and AMD driver](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html?rocm-ver=10.2.0), install Python 3.12 x64 and `uv`. From the TTS-Story folder, run `python scripts/setup_qwen3_rocm.py --amd-target gfx1101` for the RX 7800 XT. For another card, use its architecture from the AMD documentation. Once the GPU check passes, choose **AMD ROCm** in **Settings → Engines → Qwen3-TTS → Voice Design** and save.
+
+VoiceDesign uses a dedicated PyTorch environment and reuses the downloaded model weights. On Windows ROCm it runs PyTorch SDPA on the GPU. An unavailable GPU produces an error in ROCm mode. Choose **Use CustomVoice device setting** to restore the usual device selection.
+
 When this optional runtime is unavailable, **Generate voice** in the Edit speaker drawer, the **…** Generate voices button below the Cast list, and **Generate preview** on Voices → Voice creation are disabled. The notice's **Open engine settings** button opens Settings → Engines → Qwen3-TTS so the runtime can be installed. Removing Qwen3 disables those actions again without removing already saved voice samples.
 
 ## Controls TTS-Story exposes

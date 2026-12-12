@@ -1194,7 +1194,10 @@ function createQueueItem(jobId) {
         .join('');
     item.innerHTML = `
         <div class="queue-grid queue-row">${cells}</div>
-        <div class="queue-details" id="queue-job-details-${queueEscapeHtml(jobId)}" hidden></div>`;
+        <div class="queue-details" id="queue-job-details-${queueEscapeHtml(jobId)}" hidden>
+            <div class="queue-detail-summary"></div>
+            <section class="queue-working-chapters" hidden></section>
+        </div>`;
     return item;
 }
 
@@ -1215,7 +1218,7 @@ function renderQueueRowCells(job) {
             <div class="queue-job">
                 <span class="queue-job-title" title="${queueEscapeHtml(fullTitle)}"><span class="queue-job-name">${queueEscapeHtml(title.main)}</span>${title.sub ? `<span class="queue-job-sub"> · ${queueEscapeHtml(title.sub)}</span>` : ''}</span>
                 <span class="queue-job-id" title="Job ID ${queueEscapeHtml(jobId)}">${queueEscapeHtml(jobId.substring(0, 8))}</span>
-                ${status === 'failed' && error ? `<span class="queue-job-error" title="${queueEscapeHtml(error)}">${queueEscapeHtml(error.split(/\r?\n/)[0])}</span>` : ''}
+                ${(status === 'failed' || (status === 'paused' && job.engine === 'fish_audio')) && error ? `<span class="queue-job-error" title="${queueEscapeHtml(error)}">${queueEscapeHtml(error.split(/\r?\n/)[0])}</span>` : ''}
             </div>`,
         progress: renderJobProgress(job),
         output: `<span class="queue-output" title="${outputLabel}">${outputLabel}</span>`,
@@ -1231,7 +1234,7 @@ function renderQueueActions(job) {
     const canPause = status === 'queued' || status === 'processing';
     const canResume = status === 'paused'
         || status === 'interrupted'
-        || (status === 'failed' && (Number(job.processed_chunks || 0) > 0 || job.engine === 'breeze_api'));
+        || (status === 'failed' && (Number(job.processed_chunks || 0) > 0 || ['breeze_api', 'fish_audio'].includes(job.engine)));
     const canDownload = status === 'completed';
     const canCancel = status === 'queued' || status === 'processing';
     const canDelete = status !== 'processing' && status !== 'pausing';
@@ -1477,6 +1480,8 @@ function maybeRefreshExpandedDetails(job) {
         const age = Date.now() - entry.fetchedAt;
         if (entry.status !== job.status) {
             stale = true;
+        } else if (entry.chapterRevision !== job.working_chapter_revision) {
+            stale = true;
         } else if (entry.error) {
             stale = age >= QUEUE_DETAILS_RETRY_MS;
         } else if (live) {
@@ -1501,6 +1506,7 @@ async function refreshQueueJobDetails(jobId, job) {
             fetchedAt: Date.now(),
             status: job.status,
             processed: job.processed_chunks,
+            chapterRevision: job.working_chapter_revision,
             error: null,
         });
     } catch (error) {
@@ -1509,6 +1515,7 @@ async function refreshQueueJobDetails(jobId, job) {
             fetchedAt: Date.now(),
             status: job.status,
             processed: job.processed_chunks,
+            chapterRevision: job.working_chapter_revision,
             error: error.message || 'Failed to load job details',
         });
     } finally {
@@ -1684,9 +1691,155 @@ function renderQueueInlineDetails(item, job) {
                 ${fullDetailsButton}
             </div>
         </div>`;
-    if (panel._queueHtml !== html) {
-        panel.innerHTML = html;
-        panel._queueHtml = html;
+    const summary = panel.querySelector('.queue-detail-summary');
+    if (summary && summary._queueHtml !== html) {
+        summary.innerHTML = html;
+        summary._queueHtml = html;
+    }
+    renderWorkingChapters(panel.querySelector('.queue-working-chapters'), job, details);
+}
+
+function renderWorkingChapters(section, job, details) {
+    if (!section || !details) return;
+    const chapters = details.working_chapters || [];
+    section.hidden = !chapters.length;
+    if (!chapters.length) return;
+    if (!section.firstElementChild) {
+        section.innerHTML = `
+            <h4>Ready chapters</h4>
+            <div class="queue-working-player">
+                <select aria-label="Ready chapter"></select>
+                <audio controls preload="none" aria-label="Chapter audio"></audio>
+                <a class="btn btn-sm btn-ghost" download>Download chapter</a>
+                <button type="button" class="btn btn-sm btn-secondary" data-chapter-edit>Review chunks</button>
+            </div>
+            <p data-chapter-hint class="help-text"></p>
+            <div class="queue-working-editor" hidden>
+                <label>Chunk <select data-chapter-chunk></select></label>
+                <label>Text <textarea rows="4" data-chapter-text></textarea></label>
+                <label>Delivery direction <input type="text" data-chapter-direction></label>
+                <button type="button" class="btn btn-sm btn-primary" data-chapter-regen>Regenerate chunk</button>
+                <span role="status" data-chapter-status></span>
+            </div>`;
+        section.querySelector('.queue-working-player select').addEventListener('change', () => {
+            section.querySelector('.queue-working-editor').hidden = true;
+            updateWorkingChapterPlayer(section);
+        });
+        section.querySelector('[data-chapter-edit]').addEventListener('click', () => loadWorkingChapterChunks(section));
+        section.querySelector('[data-chapter-chunk]').addEventListener('change', () => selectWorkingChapterChunk(section));
+        section.querySelector('[data-chapter-regen]').addEventListener('click', () => regenerateWorkingChapterChunk(section));
+    }
+
+    section.chapterJob = job;
+    section.chapters = chapters;
+    const select = section.querySelector('.queue-working-player select');
+    const options = JSON.stringify(chapters.map(({index, title}) => [index, title]));
+    if (select.dataset.options !== options) {
+        const selected = select.value;
+        select.replaceChildren(...chapters.map(chapter => new Option(chapter.title, chapter.index)));
+        if (chapters.some(chapter => String(chapter.index) === selected)) select.value = selected;
+        select.dataset.options = options;
+    }
+    const editable = details.review_mode && ['paused', 'interrupted', 'failed'].includes(job.status);
+    section.querySelector('[data-chapter-edit]').hidden = !editable;
+    if (!editable) section.querySelector('.queue-working-editor').hidden = true;
+    section.querySelector('[data-chapter-hint]').textContent = details.review_mode && job.status === 'processing'
+        ? 'Pause the job to edit and regenerate chunks in a ready chapter.'
+        : '';
+    updateWorkingChapterPlayer(section);
+}
+
+function updateWorkingChapterPlayer(section) {
+    const select = section.querySelector('.queue-working-player select');
+    const chapter = section.chapters.find(item => String(item.index) === select.value);
+    if (!chapter) return;
+    const audio = section.querySelector('audio');
+    const source = cacheBustUrl(chapter.file_url, chapter.revision);
+    if (audio.getAttribute('src') !== source) audio.src = source;
+    section.querySelector('a').href = source;
+}
+
+function workingChapterChunksUrl(section, chapterIndex) {
+    const jobId = encodeURIComponent(section.chapterJob.job_id);
+    return `/api/jobs/${jobId}/chunks?chapter_index=${encodeURIComponent(chapterIndex)}`;
+}
+
+async function loadWorkingChapterChunks(section, chunkId, message = '') {
+    const editor = section.querySelector('.queue-working-editor');
+    const chapter = section.querySelector('.queue-working-player select').value;
+    const status = editor.querySelector('[data-chapter-status]');
+    const regenerate = editor.querySelector('[data-chapter-regen]');
+    editor.hidden = false;
+    status.textContent = 'Loading chunks…';
+    regenerate.disabled = true;
+    section.chapterChunks = [];
+    try {
+        const response = await fetch(workingChapterChunksUrl(section, chapter));
+        const payload = await response.json();
+        if (!payload.success) throw new Error(payload.error || 'Could not load chapter chunks.');
+        if (section.querySelector('.queue-working-player select').value !== chapter) return;
+        section.chapterChunks = payload.chunks || [];
+        const select = editor.querySelector('[data-chapter-chunk]');
+        select.replaceChildren(...section.chapterChunks.map(chunk => new Option(
+            `Chunk ${chunk.order_index + 1} · ${chunk.speaker || 'default'}`, chunk.id,
+        )));
+        if (chunkId) select.value = chunkId;
+        selectWorkingChapterChunk(section);
+        status.textContent = message || (section.chapterChunks.length ? '' : 'No chunks found for this chapter.');
+        regenerate.disabled = !select.value;
+    } catch (error) {
+        status.textContent = error.message;
+    }
+}
+
+function selectWorkingChapterChunk(section) {
+    const select = section.querySelector('[data-chapter-chunk]');
+    const chunk = section.chapterChunks.find(item => item.id === select.value);
+    section.querySelector('[data-chapter-text]').value = chunk?.text || '';
+    section.querySelector('[data-chapter-direction]').value = chunk?.delivery_instruction || '';
+}
+
+async function regenerateWorkingChapterChunk(section) {
+    const button = section.querySelector('[data-chapter-regen]');
+    const status = section.querySelector('[data-chapter-status]');
+    const playerSelect = section.querySelector('.queue-working-player select');
+    const chapter = playerSelect.value;
+    const chunkSelect = section.querySelector('[data-chapter-chunk]');
+    const chunkId = chunkSelect.value;
+    const text = section.querySelector('[data-chapter-text]').value.trim();
+    const direction = section.querySelector('[data-chapter-direction]').value.trim();
+    if (!text || !chunkId) {
+        status.textContent = 'Enter text for the selected chunk.';
+        return;
+    }
+    const job = section.chapterJob;
+    button.disabled = playerSelect.disabled = chunkSelect.disabled = true;
+    status.textContent = 'Regenerating chunk…';
+    try {
+        const response = await fetch(`/api/jobs/${encodeURIComponent(job.job_id)}/review/regen`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({chunk_id: chunkId, text, delivery_instruction: direction}),
+        });
+        const result = await response.json();
+        if (!result.success) throw new Error(result.error || 'Could not regenerate chunk.');
+        while (section.isConnected) {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            const response = await fetch(workingChapterChunksUrl(section, chapter));
+            const payload = await response.json();
+            if (!payload.success) throw new Error(payload.error || 'Could not load regeneration status.');
+            const task = payload.regen_tasks?.[chunkId];
+            if (task?.error || task?.status === 'failed') throw new Error(task.error || 'Regeneration failed.');
+            if (task?.status === 'completed') {
+                await refreshQueueJobDetails(job.job_id, job);
+                await loadWorkingChapterChunks(section, chunkId, 'Updated chapter is ready to play.');
+                break;
+            }
+        }
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = playerSelect.disabled = chunkSelect.disabled = false;
     }
 }
 

@@ -8,6 +8,7 @@ let libraryChunkVoiceOverrides = {};
 let libraryChunkRegenWatchers = {};
 let libraryBulkRegenWatcher = null;
 let libraryRecompileProgressWatcher = null;
+const libraryRoleFxBusyJobs = new Set();
 const LIBRARY_CHUNK_POLL_INTERVAL_MS = 2000;
 const LIBRARY_CHUNK_MAX_ERROR_BACKOFF_MS = 15000;
 
@@ -126,6 +127,7 @@ async function openChapterReviewModal(jobId, relativePath, fallbackTitle) {
         }
 
         renderChunkReviewModal(filtered);
+        await restoreLibraryRegenerationState(jobId, requestToken);
     } catch (error) {
         if (requestToken !== libraryReviewRequestToken) return;
         console.error('Error loading chapter review:', error);
@@ -149,6 +151,7 @@ function filterChapterReviewData(data, chapter) {
         has_books: false,
         full_story_available: false,
         review_chapter_index: chapterIndex,
+        review_chapter_title: chapter?.title || '',
     };
 }
 
@@ -168,7 +171,8 @@ const LIBRARY_SPEAKER_PALETTE = [
 ];
 // Speaker order of the production under review (first appearance in its chunks).
 let libraryReviewSpeakerOrder = [];
-// Where the inline chunk review panel lives: { jobId, key } (key = chapter relative path or '__full__').
+const LIBRARY_SPEAKERS_REVIEW_KEY = '__speakers__';
+// The review key identifies a chapter path, the full story, or the speakers panel.
 let libraryReviewAnchor = null;
 // Popover menu currently open: { menu, trigger }.
 let libraryOpenMenu = null;
@@ -365,7 +369,7 @@ function handleLibraryMenuKeydown(event) {
 }
 
 // Inline chunk review panel: one persistent node (#chunk-review-modal) that is parked in its hidden
-// dock and moved under the chapter row being reviewed. It survives Library re-renders.
+// dock and moved into the open production or chapter. It survives Library re-renders.
 function parkLibraryReviewPanel() {
     const host = document.getElementById('chunk-review-modal');
     const dock = document.getElementById('chunk-review-modal-overlay');
@@ -385,16 +389,23 @@ function isLibraryReviewOpenFor(jobId, key) {
     );
 }
 
-function syncLibraryReviewRowButtons() {
+function syncLibraryReviewButtons() {
     const container = document.getElementById('library-items');
     if (!container) return;
+    const panel = document.getElementById('chunk-review-modal');
+    container.querySelectorAll('.library-item-speakers-btn').forEach(button => {
+        const slot = button.closest('.library-item').querySelector('.library-speakers-review');
+        const isReviewing = Boolean(panel && slot?.contains(panel));
+        button.classList.toggle('is-open', isReviewing);
+        button.setAttribute('aria-expanded', String(isReviewing));
+    });
     container.querySelectorAll('.library-chapter').forEach(wrapper => {
         const card = wrapper.closest('.library-item');
         const isReviewing = Boolean(
             libraryReviewAnchor
             && card
             && card.dataset.jobId === libraryReviewAnchor.jobId
-            && wrapper.contains(document.getElementById('chunk-review-modal'))
+            && wrapper.contains(panel)
         );
         wrapper.classList.toggle('is-reviewing', isReviewing);
         const button = wrapper.querySelector('.library-chapter-review');
@@ -410,7 +421,7 @@ function attachLibraryReviewPanel({ scroll = false } = {}) {
     const container = document.getElementById('library-items');
     if (!host || !container || !libraryReviewAnchor) {
         parkLibraryReviewPanel();
-        syncLibraryReviewRowButtons();
+        syncLibraryReviewButtons();
         return false;
     }
     const card = Array.from(container.querySelectorAll('.library-item'))
@@ -418,7 +429,7 @@ function attachLibraryReviewPanel({ scroll = false } = {}) {
     if (!card) {
         // The production is on another page or filtered out; keep the review state and park the panel.
         parkLibraryReviewPanel();
-        syncLibraryReviewRowButtons();
+        syncLibraryReviewButtons();
         return false;
     }
     if (typeof card._librarySetExpanded === 'function') {
@@ -427,16 +438,18 @@ function attachLibraryReviewPanel({ scroll = false } = {}) {
     const wrappers = Array.from(card.querySelectorAll('.library-chapter'));
     const wrapper = wrappers.find(element => element.dataset.reviewKey === libraryReviewAnchor.key)
         || (libraryReviewAnchor.key === '__full__' ? null : wrappers.find(element => element.dataset.reviewKey === '__full__'));
-    const target = wrapper || card.querySelector('.library-chapters') || card.querySelector('.library-item-details');
+    const target = libraryReviewAnchor.key === LIBRARY_SPEAKERS_REVIEW_KEY
+        ? card.querySelector('.library-speakers-review')
+        : wrapper || card.querySelector('.library-chapters') || card.querySelector('.library-item-details');
     if (!target) {
         parkLibraryReviewPanel();
-        syncLibraryReviewRowButtons();
+        syncLibraryReviewButtons();
         return false;
     }
     if (host.parentElement !== target) {
         target.appendChild(host);
     }
-    syncLibraryReviewRowButtons();
+    syncLibraryReviewButtons();
     if (scroll && typeof host.scrollIntoView === 'function') {
         host.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
@@ -447,10 +460,20 @@ function showLibraryReviewPanel(jobId, key) {
     libraryReviewAnchor = { jobId, key: key || '__full__' };
     const host = document.getElementById('chunk-review-modal');
     if (host) host.classList.remove('hidden');
+    const speakersOnly = key === LIBRARY_SPEAKERS_REVIEW_KEY;
+    const note = host?.querySelector('.library-review-note');
+    if (note) {
+        note.textContent = speakersOnly
+            ? 'Recompile audio after regeneration to update the exported files.'
+            : 'Regenerated chunks are added to the chapter after you recompile.';
+    }
     const meta = document.getElementById('chunk-review-meta');
     if (meta) meta.textContent = '';
     const playAll = document.getElementById('chunk-review-play-all');
-    if (playAll) playAll.disabled = true;
+    if (playAll) {
+        playAll.disabled = true;
+        playAll.style.display = speakersOnly ? 'none' : '';
+    }
     attachLibraryReviewPanel({ scroll: true });
 }
 
@@ -598,8 +621,9 @@ function wireBookToggleEvents() {
 function setLibraryRecompileButtonState(hasActiveRegen, label = '') {
     const button = document.getElementById('chunk-review-recompile-btn');
     if (!button || button.dataset.recompileBusy === 'true') return;
-    button.disabled = Boolean(hasActiveRegen);
-    button.textContent = label || (hasActiveRegen ? 'Waiting for regeneration…' : 'Recompile audio');
+    const applyingFx = libraryRoleFxBusyJobs.has(chunkReviewModalJobId);
+    button.disabled = Boolean(hasActiveRegen) || applyingFx;
+    button.textContent = applyingFx ? 'Applying effects…' : label || (hasActiveRegen ? 'Waiting for regeneration…' : 'Recompile audio');
 }
 
 function setLibraryBulkActionState(isActive) {
@@ -631,10 +655,11 @@ async function fetchLibraryReviewPayload(jobId) {
 function syncLibraryChunkRegenState(jobId, payload = {}) {
     const regenTasks = payload.regen_tasks || {};
     const activeChunkIds = [];
+    const visibleIds = new Set((chunkReviewModalData?.chunks || []).map(chunk => String(chunk.id)));
     Object.entries(regenTasks).forEach(([chunkId, task]) => {
         const status = task?.status;
         if (!status) return;
-        updateLibraryChunkStatus(chunkId, status);
+        updateLibraryChunkStatus(chunkId, status, task.error);
         if (status === 'queued' || status === 'running') {
             activeChunkIds.push(chunkId);
         }
@@ -646,9 +671,29 @@ function syncLibraryChunkRegenState(jobId, payload = {}) {
         startLibraryBulkRegenWatcher(jobId, activeChunkIds, {
             resumed: true,
             startedAt: requestedTimes.length ? Math.min(...requestedTimes) : Date.now(),
+            initialPayload: payload,
         });
+    } else {
+        const terminalIds = Object.keys(regenTasks).filter(id =>
+            visibleIds.has(id) && ['failed', 'cancelled'].includes(regenTasks[id].status));
+        if (terminalIds.length) {
+            renderLibraryBulkRegenProgress({ chunkIds: terminalIds, startedAt: Date.now(), resumed: true }, payload);
+        }
     }
+    renderLibraryRegenControls(payload);
     setLibraryRecompileButtonState(Boolean(payload.review?.has_active_regen));
+}
+
+async function restoreLibraryRegenerationState(jobId, requestToken) {
+    try {
+        await requestLibraryReviewRestore(jobId);
+        const payload = await fetchLibraryReviewPayload(jobId);
+        if (requestToken === libraryReviewRequestToken) syncLibraryChunkRegenState(jobId, payload);
+    } catch (error) {
+        if (requestToken !== libraryReviewRequestToken) return;
+        console.error('Error preparing Library review state:', error);
+        setLibraryRecompileButtonState(true, 'Status unavailable');
+    }
 }
 
 async function refreshLibraryRecompileState(jobId) {
@@ -822,6 +867,7 @@ function formatEngineName(engine) {
         'elevenlabs': 'ElevenLabs · Cloud',
         'gemini_tts': 'Gemini 3.8 Flash TTS · Cloud',
         'gemini_tts_lite': 'Gemini 3.8 Flash-Lite TTS · Cloud',
+        'fish_audio': 'Fish Audio (Cloud)',
         'openai_tts': 'OpenAI-compatible TTS · Cloud',
         'localai_tts': 'LocalAI TTS · Self-hosted',
     };
@@ -1010,7 +1056,7 @@ function renderLibraryPage(items) {
                 : 'Finished audio from the Generate screen shows up here.';
         }
         emptyMessage.style.display = 'block';
-        syncLibraryReviewRowButtons();
+        syncLibraryReviewButtons();
         return;
     }
 
@@ -1061,6 +1107,7 @@ function renderLibraryPage(items) {
                     <span class="library-item-subline">${metaLine}</span>
                 </div>
                 <span class="library-item-duration"${durationLabel ? '' : ' hidden'}>${durationLabel}</span>
+                ${item.has_chunks ? '<button type="button" class="btn btn-ghost btn-md library-item-meta-action library-item-speakers-btn" aria-expanded="false" aria-controls="chunk-review-modal" title="Regenerate speakers across this entire recording">Speakers</button>' : ''}
                 <button type="button" class="btn btn-secondary btn-md library-item-meta-action library-download-btn" aria-haspopup="menu" aria-expanded="false"><span class="ms" aria-hidden="true">download</span>Download<span class="ms library-download-caret" aria-hidden="true">expand_more</span></button>
                 <button type="button" class="btn btn-ghost btn-md library-item-meta-action library-metadata-btn">Edit metadata</button>
                 <button type="button" class="btn btn-ghost btn-md library-item-meta-action library-rebuild-btn" title="Recompile chapter files and the full story from the chunk files">Rebuild</button>
@@ -1068,6 +1115,7 @@ function renderLibraryPage(items) {
                 <button type="button" class="library-item-toggle" aria-expanded="false" aria-label="Show chapters"></button>
             </div>
             <div class="library-item-details collapsed" data-job-id="${jobIdAttr}">
+                ${item.has_chunks ? '<div class="library-speakers-review"></div>' : ''}
                 <div class="library-item-scrubber">
                     <span class="library-scrub-time library-scrub-current">0:00</span>
                     <div class="library-scrub-track" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -1407,6 +1455,14 @@ function renderLibraryPage(items) {
         }
 
         // Header actions
+        itemCard.querySelector('.library-item-speakers-btn')?.addEventListener('click', () => {
+            if (isLibraryReviewOpenFor(jobId, LIBRARY_SPEAKERS_REVIEW_KEY)) {
+                closeChunkReviewModal();
+                return;
+            }
+            restoreToReview(jobId, { speakersOnly: true });
+        });
+
         const downloadBtn = itemCard.querySelector('.library-download-btn');
         downloadBtn?.addEventListener('click', (event) => {
             event.stopPropagation();
@@ -1423,6 +1479,9 @@ function renderLibraryPage(items) {
             }
             if (item.chapter_mode) {
                 entries.push({ icon: 'menu_book', label: 'Audiobook', hint: 'M4B', onClick: () => openM4BDownloadModal(jobId, displayTitle) });
+            }
+            if (item.has_chunks) {
+                entries.push({ icon: 'auto_stories', label: 'Text with narration', hint: 'EPUB 3', onClick: () => openEpubDownloadModal(jobId) });
             }
             openLibraryMenu(downloadBtn, entries);
         });
@@ -1472,7 +1531,7 @@ function renderLibraryPage(items) {
     if (libraryReviewAnchor) {
         attachLibraryReviewPanel();
     } else {
-        syncLibraryReviewRowButtons();
+        syncLibraryReviewButtons();
     }
 }
 
@@ -1583,6 +1642,108 @@ function playFullStory(jobId, fileUrl, relativePath) {
 // Download regular audio format
 function downloadLibraryAudio(jobId) {
     window.location.href = `/api/download/${jobId}`;
+}
+
+async function prepareLibraryBookExport(jobId, format, options, onProgress) {
+    const endpoint = '/api/download/' + encodeURIComponent(jobId) + '/' + format;
+    let active = true;
+    let timer;
+    const poll = async () => {
+        try {
+            const response = await fetch(endpoint + '/progress');
+            const state = await response.json();
+            if (active && state.status === 'encoding') onProgress(state.progress);
+        } catch (error) {
+            console.debug('Export progress unavailable:', error);
+        } finally {
+            if (active) timer = setTimeout(poll, 750);
+        }
+    };
+    timer = setTimeout(poll, 500);
+    try {
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(options)
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || !result.success) {
+            throw new Error(result.error || 'Book export failed.');
+        }
+        // Let the browser stream large attachments directly to disk.
+        window.location.href = endpoint;
+    } finally {
+        active = false;
+        clearTimeout(timer);
+    }
+}
+
+function openEpubDownloadModal(jobId) {
+    const modal = document.createElement('div');
+    modal.className = 'library-dialog-overlay';
+    modal.innerHTML = `
+        <div class="library-dialog" role="dialog" aria-modal="true" aria-labelledby="epub-dialog-title" style="max-width: 500px;">
+            <div class="library-dialog-header">
+                <h2 id="epub-dialog-title">Download EPUB 3</h2>
+                <button type="button" class="modal-close" aria-label="Close"><span class="ms" aria-hidden="true">close</span></button>
+            </div>
+            <form>
+                <div class="library-dialog-body">
+                    <label class="field">
+                        <span>Book language</span>
+                        <input name="language" type="text" placeholder="ru, en, en-US" spellcheck="false">
+                    </label>
+                    <p class="library-dialog-lead">Includes chapter text and synchronized narration for readers that support Media Overlays.</p>
+                    <div class="library-dialog-progress" hidden>
+                        <div class="library-dialog-progress-head">
+                            <span>Packaging text and audio…</span>
+                            <span class="library-dialog-progress-percent" role="status">0%</span>
+                        </div>
+                        <div class="library-dialog-progress-track">
+                            <div class="library-dialog-progress-fill" style="width: 0%"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="library-dialog-footer">
+                    <button type="button" class="btn btn-ghost epub-cancel">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Download EPUB</button>
+                </div>
+            </form>
+        </div>`;
+    document.body.appendChild(modal);
+    const form = modal.querySelector('form');
+    const language = form.elements.language;
+    language.value = navigator.language || '';
+    language.select();
+    const button = form.querySelector('[type=submit]');
+    const progress = modal.querySelector('.library-dialog-progress');
+    const label = progress.querySelector('.library-dialog-progress-percent');
+    const bar = progress.querySelector('.library-dialog-progress-fill');
+    const close = () => modal.remove();
+    modal.querySelector('.modal-close').addEventListener('click', close);
+    modal.querySelector('.epub-cancel').addEventListener('click', close);
+    modal.addEventListener('click', event => { if (event.target === modal) close(); });
+    modal.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (button.disabled) return;
+        progress.hidden = false;
+        label.textContent = '0%';
+        bar.style.width = '0%';
+        button.disabled = true;
+        try {
+            await prepareLibraryBookExport(jobId, 'epub', { language: language.value.trim() }, fraction => {
+                const percent = Math.floor(fraction * 100) + '%';
+                label.textContent = percent;
+                bar.style.width = percent;
+            });
+            close();
+        } catch (error) {
+            progress.hidden = true;
+            button.disabled = false;
+            alert('Error: ' + error.message);
+        }
+    });
 }
 
 // Open M4B download options modal
@@ -1787,86 +1948,27 @@ function openM4BDownloadModal(jobId, title) {
         const progressPercent = progressDiv.querySelector('#m4b-progress-percent');
         const progressStatus = progressDiv.querySelector('#m4b-progress-status');
 
-        // Poll for progress
-        const pollProgress = async () => {
-            try {
-                const response = await fetch(`/api/download/${jobId}/m4b/progress`);
-                const data = await response.json();
-                
-                if (data.progress !== undefined) {
-                    const percent = Math.round(data.progress * 100);
-                    progressBar.style.width = `${percent}%`;
-                    progressPercent.textContent = `${percent}%`;
-                    
-                    if (data.status === 'encoding') {
-                        if (data.progress < 0.5) {
-                            const encodingPercent = Math.min(100, Math.round((data.progress / 0.5) * 100));
-                            progressStatus.textContent = `Encoding audio (${encodingPercent}% of first pass)...`;
-                        } else if (data.progress < 0.75) {
-                            progressStatus.textContent = 'Merging audio files...';
-                        } else if (data.progress < 0.95) {
-                            progressStatus.textContent = 'Adding chapter markers...';
-                        } else {
-                            progressStatus.textContent = 'Finalizing...';
-                        }
-                    } else if (data.status === 'complete') {
-                        progressStatus.textContent = 'Complete!';
-                        progressBar.style.width = '100%';
-                        progressPercent.textContent = '100%';
-                        return true; // Done
-                    } else if (data.status === 'error') {
-                        progressStatus.textContent = `Error: ${data.error}`;
-                        progressStatus.style.color = 'var(--st-red)';
-                        return false; // Error
-                    }
-                }
-                return false; // Not done yet
-            } catch (e) {
-                console.error('Error polling progress:', e);
-                return false;
-            }
-        };
-
-        // Start polling
-        const pollInterval = setInterval(async () => {
-            const done = await pollProgress();
-            if (done !== false) {
-                clearInterval(pollInterval);
-            }
-        }, 500);
-
         try {
-            const response = await fetch(`/api/download/${jobId}/m4b`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    bitrate,
-                    acx_compliance: acxCompliance,
-                    cover_art: coverArtData,
-                    allow_non_square_cover: allowNonSquareCover
-                })
+            await prepareLibraryBookExport(jobId, 'm4b', {
+                bitrate,
+                acx_compliance: acxCompliance,
+                cover_art: coverArtData,
+                allow_non_square_cover: allowNonSquareCover,
+                prepare_only: true
+            }, fraction => {
+                const percent = Math.round(fraction * 100) + '%';
+                progressBar.style.width = percent;
+                progressPercent.textContent = percent;
+                if (fraction < 0.5) {
+                    progressStatus.textContent = 'Encoding chapter audio…';
+                } else if (fraction < 0.95) {
+                    progressStatus.textContent = 'Combining audio and chapter markers…';
+                } else {
+                    progressStatus.textContent = 'Finalizing…';
+                }
             });
-
-            clearInterval(pollInterval);
-
-            if (!response.ok) {
-                const error = await response.json();
-                throw new Error(error.error || 'Failed to generate M4B');
-            }
-
-            const blob = await response.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `${title.replace(/[^a-z0-9]/gi, '_')}.m4b`;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            URL.revokeObjectURL(url);
-
             closeModal();
         } catch (error) {
-            clearInterval(pollInterval);
             alert('Error: ' + error.message);
             downloadBtn.disabled = false;
             downloadBtn.textContent = originalText;
@@ -2165,7 +2267,7 @@ async function repairLibraryItem(jobId, trigger) {
 }
 
 // Open chunk review modal for a library item
-async function restoreToReview(jobId) {
+async function restoreToReview(jobId, { speakersOnly = false } = {}) {
     if (chunkReviewModalJobId) {
         // Switching reviews: stop playback/watchers of the previous one first.
         closeChunkReviewModal();
@@ -2184,16 +2286,16 @@ async function restoreToReview(jobId) {
 
     if (overlay) overlay.classList.remove('hidden');
     if (modal) modal.classList.remove('hidden');
-    if (body) body.innerHTML = '<div class="chunk-review-loading">Loading chunks…</div>';
+    if (body) body.innerHTML = `<div class="chunk-review-loading">${speakersOnly ? 'Loading speakers…' : 'Loading chunks…'}</div>`;
     if (titleEl) {
-        titleEl.textContent = 'Chunk review';
+        titleEl.textContent = speakersOnly ? 'Speakers' : 'Chunk review';
         titleEl.removeAttribute('title');
     }
     if (renameBtn) {
         renameBtn.style.display = 'none';
         renameBtn.onclick = null;
     }
-    showLibraryReviewPanel(jobId, '__full__');
+    showLibraryReviewPanel(jobId, speakersOnly ? LIBRARY_SPEAKERS_REVIEW_KEY : '__full__');
     setLibraryRecompileButtonState(true, 'Loading…');
     const requestToken = ++libraryReviewRequestToken;
 
@@ -2203,22 +2305,14 @@ async function restoreToReview(jobId) {
         if (requestToken !== libraryReviewRequestToken) return;
 
         if (!response.ok || !data.success) {
-            if (body) body.innerHTML = `<div class="chunk-review-error">Error: ${data.error}</div>`;
+            if (body) body.innerHTML = `<div class="chunk-review-error">${escapeHtml(data.error || 'Failed to load chunk data.')}</div>`;
             setLibraryRecompileButtonState(true, 'Unavailable');
             return;
         }
 
         chunkReviewModalData = data;
-        renderChunkReviewModal(data);
-        try {
-            await requestLibraryReviewRestore(jobId);
-            const reviewPayload = await fetchLibraryReviewPayload(jobId);
-            if (requestToken !== libraryReviewRequestToken) return;
-            syncLibraryChunkRegenState(jobId, reviewPayload);
-        } catch (statusError) {
-            console.error('Error preparing Library review state:', statusError);
-            setLibraryRecompileButtonState(true, 'Status unavailable');
-        }
+        renderChunkReviewModal(data, { speakersOnly });
+        await restoreLibraryRegenerationState(jobId, requestToken);
 
     } catch (error) {
         if (requestToken !== libraryReviewRequestToken) return;
@@ -2274,10 +2368,10 @@ function closeChunkReviewModal() {
     libraryReviewRequestToken += 1;
     libraryReviewAnchor = null;
     parkLibraryReviewPanel();
-    syncLibraryReviewRowButtons();
+    syncLibraryReviewButtons();
 }
 
-function renderChunkReviewModal(data) {
+function renderChunkReviewModal(data, { speakersOnly = false } = {}) {
     const body = document.getElementById('chunk-review-modal-body');
     if (!body) return;
 
@@ -2293,14 +2387,14 @@ function renderChunkReviewModal(data) {
     const metaEl = document.getElementById('chunk-review-meta');
     const playAllBtn = document.getElementById('chunk-review-play-all');
     if (metaEl) {
-        const metaParts = [`Original engine: ${formatEngineName(engine)}`];
+        const metaParts = speakersOnly ? ['Entire recording'] : [`Original engine: ${formatEngineName(engine)}`];
         if (hasBooks) metaParts.push(`${books.length} books`);
         if (hasChapters) metaParts.push(`${chapters.length} chapters`);
         metaParts.push(`${chunks.length} ${chunks.length === 1 ? 'chunk' : 'chunks'}`);
         metaEl.textContent = metaParts.join(' · ');
     }
     if (playAllBtn) {
-        playAllBtn.disabled = !chunks.some(chunk => chunk.file_url);
+        playAllBtn.disabled = speakersOnly || !chunks.some(chunk => chunk.file_url);
     }
 
     if (chunks.length === 0) {
@@ -2315,9 +2409,16 @@ function renderChunkReviewModal(data) {
     chunks.forEach(chunk => {
         const speaker = chunk.speaker || 'default';
         if (!speakerMap.has(speaker)) {
-            speakerMap.set(speaker, { count: 0, voiceLabel: chunk.voice_label || chunk.voice || 'Default' });
+            speakerMap.set(speaker, {
+                count: 0,
+                voiceLabel: chunk.voice_label || chunk.voice || 'Default',
+                effects: chunk.review_fx || {},
+                mixedEffects: false,
+            });
         }
-        speakerMap.get(speaker).count++;
+        const info = speakerMap.get(speaker);
+        info.count++;
+        info.mixedEffects ||= JSON.stringify(info.effects) !== JSON.stringify(chunk.review_fx || {});
         if (!speakerProfileMap.has(speaker) && chunk.voice_assignment?.extra?.speaker_profile) {
             speakerProfileMap.set(speaker, chunk.voice_assignment.extra.speaker_profile);
         }
@@ -2409,18 +2510,7 @@ function renderChunkReviewModal(data) {
                     </div>
                     <div class="bulk-fx-section">
                         <div class="bulk-fx-title">Audio effects</div>
-                        <div class="bulk-fx-row">
-                            <div class="bulk-fx-control">
-                                <label>Speed</label>
-                                <input type="range" class="bulk-speed-slider" data-speaker="${speakerAttr}" aria-label="Speed for ${speakerAttr}" min="0.5" max="2.0" step="0.01" value="1.0">
-                                <span class="bulk-speed-value">1.0x</span>
-                            </div>
-                            <div class="bulk-fx-control">
-                                <label>Pitch</label>
-                                <input type="range" class="bulk-pitch-slider" data-speaker="${speakerAttr}" aria-label="Pitch for ${speakerAttr}" min="-6" max="6" step="0.5" value="0">
-                                <span class="bulk-pitch-value">0</span>
-                            </div>
-                        </div>
+                        ${renderLibraryRoleEffects(info)}
                         <div class="bulk-silence-section">
                             <div class="bulk-silence-row">
                                 <span class="bulk-silence-label">Silence (seconds)</span>
@@ -2431,11 +2521,6 @@ function renderChunkReviewModal(data) {
                                 <input type="number" class="bulk-trailing-silence" data-speaker="${speakerAttr}" aria-label="Trailing silence for ${speakerAttr} (seconds)" min="0" max="30" step="0.1" value="0">
                                 <span class="bulk-trailing-silence-value">0s</span>
                             </div>
-                        </div>
-                        <div class="bulk-fx-actions">
-                            <button type="button" class="btn btn-sm btn-secondary bulk-speaker-apply-fx" data-speaker="${speakerAttr}" disabled>
-                                Apply FX
-                            </button>
                         </div>
                     </div>
                 </div>
@@ -2462,6 +2547,85 @@ function renderChunkReviewModal(data) {
     `;
     }).join('');
 
+    const chapterRebuildControls = chapterReviewMode && data.review_chapter_index !== null
+        ? `
+            <div class="chunk-review-chapter-tools">
+                <span>Rebuild this chapter's audio file from its current chunks, without recompiling the whole production.</span>
+                <button class="btn btn-sm btn-ghost" id="chunk-review-rebuild-chapter" type="button">
+                    Rebuild chapter audio file
+                </button>
+            </div>
+        `
+        : '';
+
+    body.innerHTML = `
+        <section id="library-regen-progress" class="library-regen-progress" hidden aria-live="polite">
+            <div class="library-regen-progress-heading">
+                <strong id="library-regen-progress-title">Regenerating selected speakers</strong>
+                <span id="library-regen-progress-percent">0%</span>
+            </div>
+            <div class="library-regen-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="library-regen-progress-fill" class="library-regen-progress-fill"></div>
+            </div>
+            <div class="library-regen-progress-details">
+                <span id="library-regen-progress-count">Preparing regeneration...</span>
+                <span id="library-regen-progress-time">Elapsed: 0s · Estimating time remaining...</span>
+            </div>
+            <div id="library-regen-progress-current" class="library-regen-progress-current">
+                Waiting for the first chunk to begin...
+            </div>
+            <div id="library-regen-progress-statuses" class="library-regen-progress-statuses"></div>
+            <details id="library-regen-failures" hidden>
+                <summary>Failed or cancelled chunks <span></span></summary>
+                <div class="library-regen-failure-actions">
+                    <button class="btn btn-ghost btn-xs" type="button" data-regen-retry-all="failed">Retry failed</button>
+                    <button class="btn btn-ghost btn-xs" type="button" data-regen-retry-all="cancelled">Retry cancelled</button>
+                </div>
+                <ul class="library-regen-failure-list"></ul>
+            </details>
+        </section>
+        <div class="bulk-speaker-section">
+            <div class="bulk-speaker-header">
+                <span class="bulk-speaker-hint">Regenerate every chunk of a speaker with a new voice</span>
+                <label class="chunk-review-select-all">
+                    <input type="checkbox" id="chunk-review-select-all">
+                    <span>Select all</span>
+                </label>
+                <button class="btn btn-sm btn-secondary" id="chunk-review-rebuild-selected" type="button" disabled>
+                    ${libraryBulkRegenLabel(0)}
+                </button>
+            </div>
+            ${speakerRows}
+            <div class="library-regen-controls">
+                <span id="library-regen-control-status" class="library-regen-control-status" role="status"></span>
+                <button type="button" class="btn btn-ghost btn-xs" data-regen-action="pause" disabled>Pause</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-regen-action="resume" disabled>Resume</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-regen-action="cancel" disabled>Cancel queued</button>
+            </div>
+        </div>
+        ${speakersOnly ? '' : renderLibraryReviewChunkTable(data, engine)}
+        ${chapterRebuildControls}
+    `;
+
+    // Store original engine for reference
+    body.dataset.originalEngine = engine;
+
+    // Wire chapter toggle events if chapters exist
+    if (hasChapters) {
+        wireChapterToggleEvents();
+    }
+    if (hasBooks) {
+        wireBookToggleEvents();
+    }
+
+    wireChunkReviewEvents(jobId, chunks, engine);
+    wireChapterRebuildEvents(jobId);
+    wireChapterReviewRebuildEvent(jobId, data.review_chapter_index);
+    wireBatchRebuildEvents(jobId, chunks, engine);
+}
+
+function renderLibraryReviewChunkTable(data, engine) {
+    const { chapters = [], books = [], chunks = [], has_chapters: hasChapters, has_books: hasBooks, job_id: jobId } = data;
     const chunksByChapter = new Map();
     chunks.forEach((chunk, idx) => {
         const chapterIdx = chunk.chapter_index ?? 0;
@@ -2534,75 +2698,7 @@ function renderChunkReviewModal(data) {
         chunkContent = chunks.map((chunk, idx) => renderLibraryChunkRow(jobId, chunk, engine, idx)).join('');
     }
 
-    const chapterRebuildControls = chapterReviewMode && data.review_chapter_index !== null
-        ? `
-            <div class="chunk-review-chapter-tools">
-                <span>Rebuild this chapter's audio file from its current chunks, without recompiling the whole production.</span>
-                <button class="btn btn-sm btn-ghost" id="chunk-review-rebuild-chapter" type="button">
-                    Rebuild chapter audio file
-                </button>
-            </div>
-        `
-        : '';
-
-    body.innerHTML = `
-        <section id="library-regen-progress" class="library-regen-progress" hidden aria-live="polite">
-            <div class="library-regen-progress-heading">
-                <strong id="library-regen-progress-title">Regenerating selected speakers</strong>
-                <span id="library-regen-progress-percent">0%</span>
-            </div>
-            <div class="library-regen-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                <div id="library-regen-progress-fill" class="library-regen-progress-fill"></div>
-            </div>
-            <div class="library-regen-progress-details">
-                <span id="library-regen-progress-count">Preparing regeneration...</span>
-                <span id="library-regen-progress-time">Elapsed: 0s · Estimating time remaining...</span>
-            </div>
-            <div id="library-regen-progress-current" class="library-regen-progress-current">
-                Waiting for the first chunk to begin...
-            </div>
-            <div id="library-regen-progress-statuses" class="library-regen-progress-statuses"></div>
-        </section>
-        <div class="bulk-speaker-section">
-            <div class="bulk-speaker-header">
-                <span class="bulk-speaker-hint">Regenerate every chunk of a speaker with a new voice</span>
-                <label class="chunk-review-select-all">
-                    <input type="checkbox" id="chunk-review-select-all">
-                    <span>Select all</span>
-                </label>
-                <button class="btn btn-sm btn-secondary" id="chunk-review-rebuild-selected" type="button" disabled>
-                    ${libraryBulkRegenLabel(0)}
-                </button>
-            </div>
-            ${speakerRows}
-            <div class="library-regen-controls">
-                <span id="library-regen-control-status" class="library-regen-control-status" role="status">Pause, resume or stop queued regeneration for this production. A chunk that is already rendering finishes first.</span>
-                <button type="button" class="btn btn-ghost btn-xs" data-regen-action="pause">Pause</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-regen-action="resume">Resume</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-regen-action="cancel">Stop queued</button>
-            </div>
-        </div>
-        <div class="chunk-review-table">
-            ${chunkContent}
-        </div>
-        ${chapterRebuildControls}
-    `;
-
-    // Store original engine for reference
-    body.dataset.originalEngine = engine;
-
-    // Wire chapter toggle events if chapters exist
-    if (hasChapters) {
-        wireChapterToggleEvents();
-    }
-    if (hasBooks) {
-        wireBookToggleEvents();
-    }
-
-    wireChunkReviewEvents(jobId, chunks, engine);
-    wireChapterRebuildEvents(jobId);
-    wireChapterReviewRebuildEvent(jobId, data.review_chapter_index);
-    wireBatchRebuildEvents(jobId, chunks, engine);
+    return `<div class="chunk-review-table">${chunkContent}</div>`;
 }
 
 function wireChapterReviewRebuildEvent(jobId, chapterIndex) {
@@ -2700,35 +2796,23 @@ function wireBatchRebuildEvents(jobId, chunks, engine) {
             rebuildSelected.dataset.busy = 'true';
             rebuildSelected.textContent = 'Regenerating…';
             try {
-                await requestLibraryReviewRestore(jobId);
-                setLibraryRecompileButtonState(true);
-                const queuedChunkIds = [];
+                const requests = [];
                 for (const card of selectedCards) {
                     const speaker = card.getAttribute('data-speaker') || 'default';
                     const engineSelect = card.querySelector('.bulk-speaker-engine-select');
                     const engineOverride = engineSelect?.value || engine;
                     const button = card.querySelector('.bulk-speaker-regen');
                     if (button) {
-                        const queued = await triggerBulkSpeakerRegen(
-                            jobId,
-                            speaker,
-                            chunks,
-                            engineOverride,
-                            button,
-                            { skipRestore: true }
-                        );
-                        if (!queued) {
-                            throw new Error(`Failed to queue regeneration for ${speaker}`);
-                        }
-                        queuedChunkIds.push(...queued);
+                        const entries = buildBulkSpeakerRegenRequests(speaker, chunks, engineOverride, button);
+                        if (!entries?.length) return;
+                        for (const entry of entries) requests.push(entry);
                     }
                 }
-                if (queuedChunkIds.length) {
-                    startLibraryBulkRegenWatcher(jobId, queuedChunkIds);
-                }
+                if (requests.length) await queueLibraryRegeneration(jobId, { chunks: requests });
             } catch (error) {
                 console.error('Bulk regen selected error:', error);
                 alert(error.message || 'Failed to regenerate selected speakers');
+                if (chunkReviewModalJobId === jobId) await refreshLibraryRecompileState(jobId);
             } finally {
                 rebuildSelected.dataset.busy = 'false';
                 if (libraryBulkRegenWatcher) {
@@ -2799,8 +2883,10 @@ function renderLibraryChunkRow(jobId, chunk, engine, idx) {
     const currentVoiceLabel = voiceLabel ? `Current: ${voiceLabel}` : '-- Keep current --';
     const instruction = getChunkInstruction(chunk);
     const fileUrl = chunk.file_url || '';
-    const cacheToken = chunk.regenerated_at || chunk.relative_file || Date.now().toString();
+    const cacheToken = [chunk.modified_at, chunk.regenerated_at].filter(Boolean).sort().at(-1)
+        || chunk.relative_file || Date.now().toString();
     const audioUrl = fileUrl ? `${fileUrl}?t=${encodeURIComponent(cacheToken)}` : '';
+    const fileExtension = fileUrl.match(/\.([a-z0-9]{1,6})$/i)?.[1] || 'wav';
     const regenStatus = chunk.regen_status || '';
 
     let statusBadge = '';
@@ -2831,6 +2917,10 @@ function renderLibraryChunkRow(jobId, chunk, engine, idx) {
                 <span class="library-chunk-duration">${durationLabel}</span>
                 <div class="library-chunk-actions">
                     <span class="chunk-expand-toggle" aria-hidden="true"></span>
+                    <a class="btn btn-ghost btn-xs library-chunk-download" ${audioUrl ? `href="${libraryEscapeAttr(audioUrl)}"` : 'hidden'}
+                       download="chunk-${libraryEscapeAttr(chunkId)}.${fileExtension}" title="Download this chunk" aria-label="Download this chunk">
+                        <span class="ms" aria-hidden="true">download</span>
+                    </a>
                     <button type="button" class="btn btn-ghost btn-xs library-chunk-edit" aria-expanded="false">Edit</button>
                     <button type="button" class="btn btn-ghost btn-xs library-chunk-regen" data-chunk-id="${chunkId}">Regenerate</button>
                 </div>
@@ -2960,9 +3050,15 @@ function handleLibraryChunkPlayClick(btn) {
     const url = btn.getAttribute('data-audio-url');
     if (!url) return;
 
-    // If this button is currently playing, stop it
+    // Keep the playback position when pausing the same chunk.
     if (libraryActiveAudio && libraryActivePlayButton === btn) {
-        stopLibraryChunkAudio();
+        if (libraryActiveAudio.paused) {
+            libraryActiveAudio.play().catch(error => {
+                if (error.name !== 'AbortError') console.error('Playback error:', error);
+            });
+        } else {
+            libraryActiveAudio.pause();
+        }
         return;
     }
 
@@ -2978,29 +3074,28 @@ function handleLibraryChunkPlayClick(btn) {
     libraryActiveAudio = audio;
     libraryActivePlayButton = btn;
 
-    // Update button to show stop state (the icon is drawn by CSS from .playing)
-    btn.textContent = '■';
-    btn.classList.add('playing');
-    btn.setAttribute('aria-label', 'Stop chunk');
-
-    audio.addEventListener('ended', () => {
-        resetLibraryPlayButton(btn);
-        libraryActiveAudio = null;
-        libraryActivePlayButton = null;
+    audio.addEventListener('play', () => {
+        if (libraryActiveAudio !== audio) return;
+        btn.classList.add('playing');
+        btn.setAttribute('aria-label', 'Pause chunk');
     });
-
-    audio.addEventListener('error', (err) => {
-        console.error('Playback error:', err);
-        resetLibraryPlayButton(btn);
-        libraryActiveAudio = null;
-        libraryActivePlayButton = null;
+    audio.addEventListener('pause', () => {
+        if (libraryActiveAudio !== audio) return;
+        btn.classList.remove('playing');
+        btn.setAttribute('aria-label', 'Resume chunk');
     });
-
-    audio.play().catch(err => {
-        console.error('Playback error:', err);
+    const reset = () => {
+        if (libraryActiveAudio !== audio) return;
         resetLibraryPlayButton(btn);
         libraryActiveAudio = null;
         libraryActivePlayButton = null;
+    };
+    audio.addEventListener('ended', reset);
+    audio.addEventListener('error', reset);
+    audio.play().catch(error => {
+        if (error.name === 'AbortError' && audio.paused) return;
+        console.error('Playback error:', error);
+        reset();
     });
 }
 
@@ -3134,10 +3229,11 @@ function startChunkSequence(items, startIndex = 0) {
 function wireChunkReviewEvents(jobId, chunks, engine) {
     const body = document.getElementById('chunk-review-modal-body');
     if (!body) return;
+    const requestToken = libraryReviewRequestToken;
     body.querySelectorAll('[data-regen-action]').forEach(button => {
         button.addEventListener('click', async () => {
             const action = button.dataset.regenAction;
-            if (action === 'cancel' && !confirm('Stop queued regeneration for this production? Completed audio is kept; an already-running chunk may finish.')) return;
+            if (action === 'cancel' && !confirm('Cancel queued regeneration for this production? Requests already in flight may finish.')) return;
             button.disabled = true;
             const status = body.querySelector('#library-regen-control-status');
             try {
@@ -3147,26 +3243,42 @@ function wireChunkReviewEvents(jobId, chunks, engine) {
                 if (response.status === 404 || response.status === 405) throw new Error('Restart the backend to enable regeneration controls.');
                 const result = await response.json();
                 if (!response.ok || !result.success) throw new Error(result.error || 'Unable to control regeneration.');
-                status.textContent = result.message;
+                const payload = await fetchLibraryReviewPayload(jobId);
+                if (requestToken !== libraryReviewRequestToken) return;
+                const watcher = libraryBulkRegenWatcher;
+                if (watcher?.jobId === jobId) renderLibraryBulkRegenProgress(watcher, payload);
+                else syncLibraryChunkRegenState(jobId, payload);
+                if (action === 'cancel') status.textContent = result.message;
             } catch (error) {
                 status.textContent = error.message;
-            } finally { button.disabled = false; }
+                button.disabled = false;
+            }
         });
     });
-    fetch(`/api/library/${encodeURIComponent(jobId)}/regeneration-control`)
-        .then(response => response.ok ? response.json() : null)
-        .then(result => {
-            const status = body.querySelector('#library-regen-control-status');
-            if (result?.paused && status && body.isConnected) status.textContent = result.message;
-        }).catch(() => {});
+    body.querySelector('#library-regen-failures')?.addEventListener('click', async event => {
+        const button = event.target.closest('[data-regen-retry], [data-regen-retry-all]');
+        if (!button) return;
+        const ids = button.dataset.regenRetry ? [button.dataset.regenRetry]
+            : Array.from(body.querySelectorAll(`[data-regen-retry][data-regen-status="${button.dataset.regenRetryAll}"]`),
+                         item => item.dataset.regenRetry);
+        if (!ids.length) return;
+        button.disabled = true;
+        try {
+            await queueLibraryRegeneration(jobId, { retry_chunk_ids: ids });
+        } catch (error) {
+            alert(error.message || 'Failed to retry the selected chunks.');
+            if (requestToken === libraryReviewRequestToken) await refreshLibraryRecompileState(jobId);
+        } finally {
+            button.disabled = false;
+        }
+    });
 
     // "Play all in order" is bound once on the panel's static header (handleLibraryReviewPlayAll).
 
     // Chunk card expand/collapse toggle ("Edit" or a click on the row)
     body.querySelectorAll('.library-chunk-summary').forEach(summary => {
         summary.addEventListener('click', (e) => {
-            // Don't toggle if clicking the play or regenerate buttons
-            if (e.target.closest('.library-chunk-play') || e.target.closest('.library-chunk-regen')) return;
+            if (e.target.closest('.library-chunk-play, .library-chunk-regen, .library-chunk-download')) return;
 
             const card = summary.closest('.library-chunk-card');
             const details = card?.querySelector('.library-chunk-details');
@@ -3402,30 +3514,7 @@ function wireChunkReviewEvents(jobId, chunks, engine) {
         });
     });
 
-    // Bulk speaker FX sliders
-    body.querySelectorAll('.bulk-speed-slider').forEach(slider => {
-        slider.addEventListener('input', () => {
-            const valueSpan = slider.parentElement.querySelector('.bulk-speed-value');
-            if (valueSpan) valueSpan.textContent = `${parseFloat(slider.value).toFixed(2)}x`;
-            updateBulkApplyFxButtonState(slider);
-        });
-    });
-
-    body.querySelectorAll('.bulk-pitch-slider').forEach(slider => {
-        slider.addEventListener('input', () => {
-            const valueSpan = slider.parentElement.querySelector('.bulk-pitch-value');
-            if (valueSpan) valueSpan.textContent = parseFloat(slider.value).toFixed(1);
-            updateBulkApplyFxButtonState(slider);
-        });
-    });
-
-    // Bulk speaker Apply FX buttons
-    body.querySelectorAll('.bulk-speaker-apply-fx').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const speaker = btn.getAttribute('data-speaker');
-            triggerBulkSpeakerApplyFx(jobId, speaker, chunks, btn);
-        });
-    });
+    wireLibraryRoleEffects(jobId, chunks, body);
 }
 
 async function initLibraryVoiceFilters(engine) {
@@ -3606,6 +3695,15 @@ function resolveLocalAIFreeformSelection(select) {
     return { cancelled: false, voice, language };
 }
 
+function resolveFishLibraryVoice(value) {
+    if (!value) return null;
+    if (value === '__fish_voice_id__') {
+        const id = window.prompt('Enter a Fish Audio Voice ID:', '')?.trim();
+        return id ? {voice: id, extra: {fish_audio_source: 'id'}} : null;
+    }
+    return {audio_prompt_path: value, extra: {fish_audio_source: 'sample'}};
+}
+
 function initializeReviewCardOnDemand(card, initialize) {
     if (!card) return;
     let initialized = false;
@@ -3714,7 +3812,7 @@ async function populateLibraryVoiceSelects(engine) {
     const isLocalAITts = normalizedEngine.includes('localaitts');
     const isPocketPreset = normalizedEngine.includes('pocketttspreset');
     const isPocket = normalizedEngine.includes('pockettts') && !isPocketPreset;
-    const usesVoicePrompts = isChatterbox || isVoxCPM || isQwenClone || isOmniClone || isDotsTts || isPocket;
+    const usesVoicePrompts = normalizedEngine === 'fishaudio' || isChatterbox || isVoxCPM || isQwenClone || isOmniClone || isDotsTts || isPocket;
 
     let voices = [];
     try {
@@ -3992,7 +4090,7 @@ async function populateLibraryVoiceSelects(engine) {
         engineName = (engineName || '').toLowerCase().replace(/[_-]/g, '');
         updateLocalAIManualFields(select, engineName.includes('localaitts'));
         const isPocketPreset = engineName.includes('pocketttspreset');
-        const usesPrompts = engineName.includes('chatterbox')
+        const usesPrompts = engineName === 'fishaudio' || engineName.includes('chatterbox')
             || engineName.includes('voxcpm')
             || (engineName.includes('pockettts') && !isPocketPreset)
             || (engineName.includes('qwen3') && engineName.includes('clone'))
@@ -4138,6 +4236,7 @@ async function populateLibraryVoiceSelects(engine) {
             select.appendChild(opt);
         });
         if (isLocalAITts) appendLocalAIFreeformOption(select);
+        if (engineName === 'fishaudio') select.add(new Option('Enter a Fish Audio Voice ID...', '__fish_voice_id__'));
         
         if (selectedValue) {
             select.value = selectedValue;
@@ -4157,7 +4256,7 @@ async function populateLibraryVoiceSelects(engine) {
         engineName = (engineName || '').toLowerCase().replace(/[_-]/g, '');
         updateLocalAIManualFields(select, engineName.includes('localaitts'));
         const isPocketPreset = engineName.includes('pocketttspreset');
-        const usesPrompts = engineName.includes('breeze') || engineName.includes('chatterbox')
+        const usesPrompts = engineName === 'fishaudio' || engineName.includes('breeze') || engineName.includes('chatterbox')
             || engineName.includes('voxcpm')
             || (engineName.includes('pockettts') && !isPocketPreset)
             || (engineName.includes('qwen3') && engineName.includes('clone'))
@@ -4320,6 +4419,7 @@ async function populateLibraryVoiceSelects(engine) {
             select.appendChild(opt);
         });
         if (isLocalAITts) appendLocalAIFreeformOption(select);
+        if (engineName === 'fishaudio') select.add(new Option('Enter a Fish Audio Voice ID...', '__fish_voice_id__'));
         if (previousValue) {
             if (!Array.from(select.options).some(option => option.value === previousValue)) select.add(new Option(previousLabel, previousValue));
             select.value = previousValue;
@@ -4370,6 +4470,7 @@ async function populateLibraryVoiceSelects(engine) {
                                     <option value="gemini_tts">Gemini 3.8 Flash TTS · Cloud</option>
                                     <option value="gemini_tts_lite">Gemini 3.8 Flash-Lite TTS · Cloud</option>
                                     <option value="openai_tts">OpenAI-compatible TTS</option>
+                                    <option value="fish_audio">Fish Audio</option>
             <option value="localai_tts">LocalAI TTS</option>
         `;
         window.appendLocalAIModelOptions(select);
@@ -4524,6 +4625,7 @@ async function populateLibraryVoiceSelects(engine) {
                                     <option value="gemini_tts">Gemini 3.8 Flash TTS · Cloud</option>
                                     <option value="gemini_tts_lite">Gemini 3.8 Flash-Lite TTS · Cloud</option>
                                     <option value="openai_tts">OpenAI-compatible TTS</option>
+                                    <option value="fish_audio">Fish Audio</option>
             <option value="localai_tts">LocalAI TTS</option>
         `;
         
@@ -4677,15 +4779,7 @@ function updateBulkRegenButtonState(checkbox) {
     btn.disabled = !(isChecked && hasVoice);
 }
 
-async function triggerBulkSpeakerRegen(
-    jobId,
-    speaker,
-    chunks,
-    engine,
-    button,
-    { skipRestore = false } = {}
-) {
-    const body = document.getElementById('chunk-review-modal-body');
+function buildBulkSpeakerRegenRequests(speaker, chunks, engine, button) {
     const card = button.closest('.bulk-speaker-card');
     const select = card?.querySelector('.bulk-speaker-voice-select');
     const normalizedEngine = window.localAIEngineChoice(engine).engine.toLowerCase().replace(/[_-]/g, '');
@@ -4720,7 +4814,10 @@ async function triggerBulkSpeakerRegen(
     // Build voice payload based on engine type
     const voiceData = libraryVoiceMap.get(voiceValue || '');
     let voicePayload;
-    if (usesVoicePrompts) {
+    if (normalizedEngine === 'fishaudio') {
+        voicePayload = resolveFishLibraryVoice(voiceValue);
+        if (!voicePayload) return;
+    } else if (usesVoicePrompts) {
         const promptEntry = libraryVoiceMap.get(voiceValue);
         voicePayload = {
             audio_prompt_path: voiceValue,
@@ -4770,83 +4867,67 @@ async function triggerBulkSpeakerRegen(
     const bulkPitch = parseFloat(bulkPitchSlider?.value || 0);
     const leadingSilenceSec = parseFloat(bulkLeadingSilence?.value || 0);
     const trailingSilenceSec = parseFloat(bulkTrailingSilence?.value || 0);
-    if (Math.abs(bulkSpeed - 1.0) > 0.005) {
-        voicePayload = { ...(voicePayload || {}), speed: parseFloat(bulkSpeed.toFixed(2)) };
-    }
-    if (Math.abs(bulkPitch) > 0.01) {
-        voicePayload = { ...(voicePayload || {}), fx: { ...((voicePayload || {}).fx || {}), pitch: parseFloat(bulkPitch.toFixed(1)) } };
-    }
     // Always send silence values (even when zero) so backend knows to explicitly remove existing silence
     voicePayload = { ...(voicePayload || {}), leading_silence_ms: Math.round(leadingSilenceSec * 1000), trailing_silence_ms: Math.round(trailingSilenceSec * 1000) };
 
+    return speakerChunks.flatMap(chunk => {
+        const chunkId = chunk.id;
+        const chunkCard = document.querySelector(`.library-chunk-card[data-chunk-id="${chunkId}"]`);
+        const textarea = chunkCard?.querySelector('.library-chunk-textarea');
+        const text = textarea ? textarea.value.trim() : chunk.text;
+        if (!text) return [];
+
+        const chunkVoice = { ...voicePayload };
+        // Saved post-processing is reapplied to the new audio by the backend.
+        if (!chunk.review_fx) {
+            if (Math.abs(bulkSpeed - 1.0) > 0.005) chunkVoice.speed = parseFloat(bulkSpeed.toFixed(2));
+            if (Math.abs(bulkPitch) > 0.01) chunkVoice.fx = { ...chunkVoice.fx, pitch: parseFloat(bulkPitch.toFixed(1)) };
+        }
+
+        const requestBody = { chunk_id: chunkId, text, voice: chunkVoice };
+        if (engine) requestBody.engine = engine;
+        window.applyLocalAIModelToRegenRequest(requestBody);
+        return [requestBody];
+    });
+}
+
+async function queueLibraryRegeneration(jobId, payload, { skipRestore = false } = {}) {
+    const token = libraryReviewRequestToken;
+    if (!skipRestore) await requestLibraryReviewRestore(jobId);
+    if (token === libraryReviewRequestToken) setLibraryRecompileButtonState(true);
+    const response = await fetch(`/api/jobs/${jobId}/review/regen-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    if (response.status === 405 || (response.status === 404 && !response.headers.get('content-type')?.includes('json'))) {
+        throw new Error('Restart TTS-Story to enable batch regeneration.');
+    }
+    const result = await response.json();
+    if (!response.ok || !result.success) throw new Error(result.error || 'Could not queue regeneration.');
+    if (token === libraryReviewRequestToken && result.chunk_ids?.length) {
+        for (const request of payload.chunks || []) libraryChunkVoiceOverrides[request.chunk_id] = request.voice;
+        const active = libraryBulkRegenWatcher?.jobId === jobId ? libraryBulkRegenWatcher.chunkIds : [];
+        startLibraryBulkRegenWatcher(jobId, active.concat(result.chunk_ids));
+    }
+    return result.chunk_ids;
+}
+
+async function triggerBulkSpeakerRegen(jobId, speaker, chunks, engine, button, options) {
+    const requests = buildBulkSpeakerRegenRequests(speaker, chunks, engine, button);
+    if (!requests?.length) return false;
+    const label = button.textContent;
     button.disabled = true;
-    button.textContent = `Regenerating ${speakerChunks.length}…`;
-
+    button.textContent = 'Queueing…';
     try {
-        if (!skipRestore) {
-            await requestLibraryReviewRestore(jobId);
-        }
-        setLibraryRecompileButtonState(true);
-
-        const queuedChunkIds = [];
-        // Regenerate each chunk for this speaker
-        for (const chunk of speakerChunks) {
-            const chunkId = chunk.id;
-            const chunkCard = document.querySelector(`.library-chunk-card[data-chunk-id="${chunkId}"]`);
-            const textarea = chunkCard?.querySelector('.library-chunk-textarea');
-            const text = textarea ? textarea.value.trim() : chunk.text;
-
-            if (!text) continue;
-
-            // Update the individual chunk's voice override
-            libraryChunkVoiceOverrides[chunkId] = { ...voicePayload };
-            
-            const requestBody = {
-                chunk_id: chunkId,
-                text: text,
-                voice: voicePayload,
-            };
-            // Use the engine passed in from the per-speaker dropdown
-            if (engine) {
-                requestBody.engine = engine;
-            }
-            window.applyLocalAIModelToRegenRequest(requestBody);
-
-            const response = await fetch(`/api/jobs/${jobId}/review/regen`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestBody),
-            });
-
-            const data = await response.json();
-            if (!response.ok || !data.success) {
-                throw new Error(
-                    data.error || `Failed to queue chunk ${chunkId} for ${speaker}`
-                );
-            }
-            updateLibraryChunkStatus(chunkId, 'queued');
-            queuedChunkIds.push(chunkId);
-        }
-
-        if (!skipRestore && queuedChunkIds.length) {
-            startLibraryBulkRegenWatcher(jobId, queuedChunkIds);
-        }
-        button.textContent = 'Queued!';
-        setTimeout(() => {
-            button.textContent = 'Regenerate all';
-            button.disabled = false;
-        }, 2000);
-        return queuedChunkIds;
-
+        return await queueLibraryRegeneration(jobId, { chunks: requests }, options);
     } catch (error) {
-        console.error('Bulk regen error:', error);
-        if (!skipRestore) {
-            alert(error.message || 'Failed to queue bulk regeneration');
-        }
-        button.textContent = 'Regenerate all';
-        button.disabled = false;
-        await refreshLibraryRecompileState(jobId);
+        alert(error.message || 'Failed to queue bulk regeneration');
+        if (chunkReviewModalJobId === jobId) await refreshLibraryRecompileState(jobId);
         return false;
+    } finally {
+        button.textContent = label;
+        button.disabled = false;
     }
 }
 
@@ -4902,7 +4983,14 @@ async function triggerLibraryChunkRegen(jobId, chunkId, button) {
     const usesVoicePrompts = isChatterbox || isVoxCPM || isQwenClone || isOmniClone || isDotsTts;
     const voiceData = libraryVoiceMap.get(voiceValue);
 
-    if (usesVoicePrompts) {
+    if (normalizedEngine === 'fishaudio') {
+        const selected = resolveFishLibraryVoice(selectedVoiceValue);
+        if (selectedVoiceValue && !selected) {
+            setRegenButtonBusy(button, false);
+            return;
+        }
+        if (selected) voicePayload = selected;
+    } else if (usesVoicePrompts) {
         if (selectedVoiceValue) {
             const promptEntry = libraryVoiceMap.get(selectedVoiceValue);
             voicePayload = {
@@ -5025,7 +5113,7 @@ async function triggerLibraryChunkRegen(jobId, chunkId, button) {
     }
 }
 
-function updateLibraryChunkStatus(chunkId, status) {
+function updateLibraryChunkStatus(chunkId, status, error = '') {
     const card = document.querySelector(`.library-chunk-card[data-chunk-id="${chunkId}"]`);
     if (!card) return;
 
@@ -5041,7 +5129,9 @@ function updateLibraryChunkStatus(chunkId, status) {
     } else if (status === 'running') {
         badge = '<span class="review-chip warning">Rendering</span>';
     } else if (status === 'failed') {
-        badge = '<span class="review-chip error">Failed</span>';
+        badge = `<span class="review-chip error" title="${libraryEscapeAttr(error)}">Failed</span>`;
+    } else if (status === 'cancelled') {
+        badge = '<span class="review-chip warning">Cancelled</span>';
     } else if (status === 'completed') {
         badge = '<span class="review-chip success">Updated</span>';
     } else if (status === 'unknown') {
@@ -5053,7 +5143,7 @@ function updateLibraryChunkStatus(chunkId, status) {
         setRegenButtonBusy(regenButton, true, 'Queued…');
     } else if (status === 'running') {
         setRegenButtonBusy(regenButton, true, 'Rendering…');
-    } else if (status === 'completed' || status === 'failed' || status === 'unknown') {
+    } else if (['completed', 'failed', 'cancelled', 'unknown'].includes(status)) {
         setRegenButtonBusy(regenButton, false);
     }
 
@@ -5084,11 +5174,16 @@ function updateLibraryCompletedChunk(chunkId, chunk) {
     const card = document.querySelector(`.library-chunk-card[data-chunk-id="${chunkId}"]`);
     if (card) {
         const playBtn = card.querySelector('.library-chunk-play');
-        const cacheToken = chunk.regenerated_at || Date.now().toString();
+        const cacheToken = [chunk.modified_at, chunk.regenerated_at].filter(Boolean).sort().at(-1) || Date.now().toString();
         const newUrl = `${chunk.file_url}?t=${encodeURIComponent(cacheToken)}`;
         if (playBtn) {
             playBtn.setAttribute('data-audio-url', newUrl);
             playBtn.disabled = false;
+        }
+        const download = card.querySelector('.library-chunk-download');
+        if (download) {
+            download.href = newUrl;
+            download.hidden = false;
         }
         const voiceLabelEl = card.querySelector('.library-chunk-voice-label');
         const newVoiceLabel = chunk.voice || chunk.voice_label;
@@ -5104,6 +5199,52 @@ function updateLibraryCompletedChunk(chunkId, chunk) {
     }
 }
 
+function renderLibraryRegenControls(payload) {
+    const status = document.getElementById('library-regen-control-status');
+    if (!status) return;
+    const controls = status.parentElement;
+    const active = Boolean(payload.review?.has_active_regen);
+    const paused = Boolean(payload.review?.regen_paused);
+    controls.querySelector('[data-regen-action="pause"]').disabled = !active || paused;
+    controls.querySelector('[data-regen-action="resume"]').disabled = !paused;
+    controls.querySelector('[data-regen-action="cancel"]').disabled = !active;
+    status.textContent = paused ? payload.review.regen_pause_reason || 'Paused. Active requests may finish.'
+        : (active ? 'Queue active' : '');
+}
+
+function renderLibraryRegenFailures(payload) {
+    const details = document.getElementById('library-regen-failures');
+    if (!details) return;
+    const tasks = payload.regen_tasks || {};
+    const chapters = new Map((chunkReviewModalData?.chapters || []).map(chapter => [chapter.index, chapter.title]));
+    const items = (chunkReviewModalData?.chunks || []).filter(chunk => ['failed', 'cancelled'].includes(tasks[chunk.id]?.status));
+    if (details.hidden && items.length) details.open = true;
+    details.hidden = !items.length;
+    details.querySelector('summary span').textContent = items.length ? `(${items.length})` : '';
+    details.querySelectorAll('[data-regen-retry-all]').forEach(button => {
+        button.hidden = !items.some(chunk => tasks[chunk.id].status === button.dataset.regenRetryAll);
+    });
+    const markup = items.map(chunk => {
+        const task = tasks[chunk.id];
+        const chapter = chapters.get(chunk.chapter_index) || chunkReviewModalData.review_chapter_title
+            || `Chapter ${(chunk.chapter_index ?? 0) + 1}`;
+        const label = `${chapter} · ${chunk.speaker || 'default'} · #${chunk.id}`;
+        return `<li>
+            <div><strong>${escapeHtml(label)}</strong>
+                <p>${escapeHtml(task.text || chunk.text || '')}</p>
+                <small>${escapeHtml(task.error || (task.status === 'cancelled' ? 'Cancelled' : 'Synthesis failed'))}</small>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" data-regen-status="${task.status}"
+                    data-regen-retry="${libraryEscapeAttr(chunk.id)}">Retry</button>
+        </li>`;
+    }).join('');
+    const list = details.querySelector('.library-regen-failure-list');
+    if (list._lastMarkup !== markup) {
+        list._lastMarkup = markup;
+        list.innerHTML = markup;
+    }
+}
+
 function renderLibraryBulkRegenProgress(watcher, payload = {}) {
     const panel = document.getElementById('library-regen-progress');
     if (!panel || !watcher) return;
@@ -5111,7 +5252,7 @@ function renderLibraryBulkRegenProgress(watcher, payload = {}) {
     const tasks = payload.regen_tasks || {};
     const chunks = payload.chunks || [];
     const chunkById = new Map(chunks.map(chunk => [String(chunk.id), chunk]));
-    const counts = { completed: 0, running: 0, queued: 0, failed: 0, unknown: 0 };
+    const counts = { completed: 0, running: 0, queued: 0, failed: 0, cancelled: 0, unknown: 0 };
     let runningChunkId = null;
 
     watcher.chunkIds.forEach(chunkId => {
@@ -5122,14 +5263,14 @@ function renderLibraryBulkRegenProgress(watcher, payload = {}) {
         if (!(status in counts)) status = 'unknown';
         counts[status] += 1;
         if (status === 'running' && !runningChunkId) runningChunkId = chunkId;
-        updateLibraryChunkStatus(chunkId, status);
+        updateLibraryChunkStatus(chunkId, status, tasks[chunkId]?.error);
         if (status === 'completed') {
             updateLibraryCompletedChunk(chunkId, chunkById.get(String(chunkId)));
         }
     });
 
     const total = watcher.chunkIds.length;
-    const finished = counts.completed + counts.failed;
+    const finished = counts.completed + counts.failed + counts.cancelled;
     const percent = total ? Math.round((finished / total) * 100) : 0;
     const elapsedSeconds = (Date.now() - watcher.startedAt) / 1000;
     const remaining = counts.queued + counts.running;
@@ -5142,7 +5283,7 @@ function renderLibraryBulkRegenProgress(watcher, payload = {}) {
     let timeText = `Elapsed: ${formatLibraryRegenDuration(elapsedSeconds)}`;
     if (remaining > 0 && completedDurations.length) {
         const averageSeconds = completedDurations.reduce((sum, duration) => sum + duration, 0) / completedDurations.length;
-        timeText += ` · About ${formatLibraryRegenDuration(averageSeconds * remaining)} remaining`;
+        timeText += ` · About ${formatLibraryRegenDuration(averageSeconds * remaining / Math.max(1, counts.running))} remaining`;
     } else if (remaining > 0) {
         timeText += ' · Estimating time remaining...';
     }
@@ -5157,12 +5298,16 @@ function renderLibraryBulkRegenProgress(watcher, payload = {}) {
     const statuses = document.getElementById('library-regen-progress-statuses');
 
     panel.hidden = false;
+    renderLibraryRegenControls(payload);
+    renderLibraryRegenFailures(payload);
     panel.classList.toggle('has-errors', counts.failed > 0);
     panel.classList.toggle('is-complete', remaining === 0 && counts.unknown === 0);
     if (title) {
         title.textContent = remaining > 0
-            ? (watcher.resumed ? 'Regeneration in progress' : 'Regenerating selected speakers')
-            : (counts.failed ? 'Regeneration finished with errors' : 'Regeneration complete');
+            ? (payload.review?.regen_paused ? 'Regeneration paused'
+                : (watcher.resumed ? 'Regeneration in progress' : 'Regenerating selected speakers'))
+            : (counts.failed ? 'Regeneration finished with errors'
+                : (counts.cancelled ? 'Regeneration cancelled' : 'Regeneration complete'));
     }
     if (percentEl) percentEl.textContent = `${percent}%`;
     if (fill) fill.style.width = `${percent}%`;
@@ -5175,6 +5320,7 @@ function renderLibraryBulkRegenProgress(watcher, payload = {}) {
             <span class="library-regen-stat active">${counts.running} rendering</span>
             <span class="library-regen-stat queued">${counts.queued} queued</span>
             <span class="library-regen-stat error">${counts.failed} failed</span>
+            ${counts.cancelled ? `<span class="library-regen-stat">${counts.cancelled} cancelled</span>` : ''}
         `;
     }
 
@@ -5184,13 +5330,17 @@ function renderLibraryBulkRegenProgress(watcher, payload = {}) {
             const position = watcher.chunkIds.indexOf(runningChunkId) + 1;
             const speaker = chunk?.speaker || 'default';
             const preview = String(chunk?.text || '').replace(/\s+/g, ' ').trim();
-            current.textContent = `Rendering chunk ${position} of ${total} · ${speaker}${preview ? ` · ${preview.slice(0, 90)}${preview.length > 90 ? '…' : ''}` : ''}`;
+            current.textContent = `${counts.running > 1 ? `Rendering ${counts.running} chunks. ` : ''}Chunk ${position} of ${total} · ${speaker}${preview ? ` · ${preview.slice(0, 90)}${preview.length > 90 ? '…' : ''}` : ''}`;
+        } else if (payload.review?.regen_paused && remaining > 0) {
+            current.textContent = 'Select Resume to continue queued chunks.';
         } else if (remaining > 0) {
             current.textContent = 'Waiting for the next queued chunk to begin rendering...';
         } else if (counts.unknown > 0) {
             current.textContent = 'Some chunk statuses could not be confirmed. Refresh the Library item before recompiling.';
         } else if (counts.failed > 0) {
-            current.textContent = `${counts.failed} chunk${counts.failed === 1 ? '' : 's'} failed. Review the failed chunks before recompiling.`;
+            current.textContent = 'Open the failed chunks list to see the errors or retry.';
+        } else if (counts.cancelled > 0) {
+            current.textContent = 'Cancelled chunks can be retried from the list below.';
         } else {
             current.textContent = `All ${total} chunks were updated successfully. You can now recompile the audio.`;
         }
@@ -5211,7 +5361,7 @@ function stopLibraryBulkRegenWatcher() {
     libraryBulkRegenWatcher = null;
 }
 
-function startLibraryBulkRegenWatcher(jobId, chunkIds, { resumed = false, startedAt = Date.now() } = {}) {
+function startLibraryBulkRegenWatcher(jobId, chunkIds, { resumed = false, startedAt = Date.now(), initialPayload = null } = {}) {
     const uniqueChunkIds = [...new Set((chunkIds || []).map(String))];
     if (!uniqueChunkIds.length) return;
 
@@ -5222,7 +5372,7 @@ function startLibraryBulkRegenWatcher(jobId, chunkIds, { resumed = false, starte
             clearTimeout(libraryChunkRegenWatchers[key].timer);
         }
         delete libraryChunkRegenWatchers[key];
-        updateLibraryChunkStatus(chunkId, 'queued');
+        if (!initialPayload) updateLibraryChunkStatus(chunkId, 'queued');
     });
 
     const watcher = {
@@ -5234,7 +5384,7 @@ function startLibraryBulkRegenWatcher(jobId, chunkIds, { resumed = false, starte
         timer: null,
     };
     libraryBulkRegenWatcher = watcher;
-    renderLibraryBulkRegenProgress(watcher, {
+    renderLibraryBulkRegenProgress(watcher, initialPayload || {
         regen_tasks: Object.fromEntries(uniqueChunkIds.map(chunkId => [chunkId, { status: 'queued' }])),
         review: { has_active_regen: true },
         chunks: chunkReviewModalData?.chunks || [],
@@ -5247,6 +5397,7 @@ async function pollLibraryBulkRegenStatus(watcher) {
 
     try {
         const payload = await fetchLibraryReviewPayload(watcher.jobId);
+        if (libraryBulkRegenWatcher !== watcher) return;
         watcher.failures = 0;
         const progress = renderLibraryBulkRegenProgress(watcher, payload);
         const hasActiveRegen = Boolean(payload.review?.has_active_regen);
@@ -5255,6 +5406,7 @@ async function pollLibraryBulkRegenStatus(watcher) {
             return;
         }
     } catch (error) {
+        if (libraryBulkRegenWatcher !== watcher) return;
         console.error('Bulk regeneration progress error:', error);
         watcher.failures += 1;
         const current = document.getElementById('library-regen-progress-current');
@@ -5296,6 +5448,7 @@ async function pollLibraryChunkStatus(jobId, chunkId, entry) {
 
     try {
         const data = await fetchLibraryReviewPayload(jobId);
+        if (libraryChunkRegenWatchers[watcherKey] !== entry) return;
         entry.failures = 0;
 
         const chunks = data.chunks || [];
@@ -5316,32 +5469,16 @@ async function pollLibraryChunkStatus(jobId, chunkId, entry) {
             }
         }
 
-        updateLibraryChunkStatus(chunkId, status);
+        updateLibraryChunkStatus(chunkId, status, task?.error);
+        renderLibraryRegenControls(data);
         setLibraryRecompileButtonState(hasActiveRegen);
 
-        if (status === 'completed' || status === 'failed' || status === 'unknown') {
+        if (['completed', 'failed', 'cancelled', 'unknown'].includes(status)) {
             resetChunkRegenButton(chunkId);
-            if (status === 'completed' && chunk?.file_url) {
-                const card = document.querySelector(`.library-chunk-card[data-chunk-id="${chunkId}"]`);
-                if (card) {
-                    const playBtn = card.querySelector('.library-chunk-play');
-                    const cacheToken = chunk.regenerated_at || Date.now().toString();
-                    const newUrl = `${chunk.file_url}?t=${encodeURIComponent(cacheToken)}`;
-                    if (playBtn) {
-                        playBtn.setAttribute('data-audio-url', newUrl);
-                        playBtn.disabled = false;
-                    }
-                    // Update voice label (API returns 'voice', not 'voice_label')
-                    const voiceLabelEl = card.querySelector('.library-chunk-voice-label');
-                    const newVoiceLabel = chunk.voice || chunk.voice_label;
-                    if (voiceLabelEl && newVoiceLabel) {
-                        voiceLabelEl.textContent = newVoiceLabel;
-                    }
-                }
-                const cachedChunk = (chunkReviewModalData?.chunks || []).find(item => item.id === chunkId);
-                if (cachedChunk) {
-                    Object.assign(cachedChunk, chunk);
-                }
+            if (status === 'completed') {
+                updateLibraryCompletedChunk(chunkId, chunk);
+            } else if (['failed', 'cancelled'].includes(status) && !libraryBulkRegenWatcher) {
+                renderLibraryBulkRegenProgress({ chunkIds: [chunkId], startedAt: Date.now() }, data);
             }
             delete libraryChunkRegenWatchers[watcherKey];
             return;
@@ -5534,6 +5671,212 @@ async function recompileLibraryAudio() {
     }
 }
 
+const LIBRARY_ROLE_FX_PRESETS = [
+    { id: 'dry', name: 'Original audio', effects: {} },
+    { id: 'thought', name: 'Internal monologue', effects: { reverb: 10, decay_ms: 550, lowpass_hz: 7200, volume_db: -1.5 } },
+    { id: 'cinematic', name: 'Cinematic inner voice', effects: { reverb: 18, decay_ms: 1000, echo: 10, delay_ms: 80, feedback: 7, width: 120 } },
+    { id: 'quiet', name: 'Quiet thoughts', effects: { reverb: 7, lowpass_hz: 5800, volume_db: -2, compression: 2 } },
+    { id: 'telepathy', name: 'Telepathy', effects: { reverb: 30, decay_ms: 1000, echo: 14, delay_ms: 125, chorus: 12, width: 140 } },
+    { id: 'memory', name: 'Memory', effects: { reverb: 16, decay_ms: 900, lowpass_hz: 4600, highpass_hz: 180, volume_db: -1 } },
+    { id: 'dream', name: 'Dream', effects: { reverb: 28, decay_ms: 1500, chorus: 18, width: 145, lowpass_hz: 5200 } },
+    { id: 'telephone', name: 'Telephone', effects: { highpass_hz: 330, lowpass_hz: 3400, compression: 2.5 } },
+    { id: 'radio', name: 'Radio', effects: { highpass_hz: 450, lowpass_hz: 2800, compression: 4, distortion: 18 } },
+    { id: 'muffled', name: 'Behind a wall', effects: { lowpass_hz: 1100, volume_db: -5, reverb: 7 } },
+    { id: 'hall', name: 'Large hall', effects: { reverb: 26, decay_ms: 1800, width: 130 } },
+];
+
+const LIBRARY_ROLE_FX_CONTROLS = [
+    ['speed', 'Speed', 1, 0.5, 2, 0.01, '×'],
+    ['pitch', 'Pitch', 0, -12, 12, 0.5, 'st'],
+    ['volume_db', 'Volume', 0, -24, 12, 0.5, 'dB'],
+    ['reverb', 'Reverb', 0, 0, 60, 1, '%'],
+    ['echo', 'Echo', 0, 0, 60, 1, '%'],
+    ['decay_ms', 'Reverb decay', 600, 100, 2500, 10, 'ms'],
+    ['delay_ms', 'Echo delay', 110, 20, 600, 1, 'ms'],
+    ['feedback', 'Echo feedback', 0, 0, 55, 1, '%'],
+    ['lowpass_hz', 'Low-pass', 0, 0, 20000, 10, 'Hz'],
+    ['highpass_hz', 'High-pass', 0, 0, 2000, 10, 'Hz'],
+    ['chorus', 'Chorus', 0, 0, 60, 1, '%'],
+    ['width', 'Stereo width', 100, 0, 200, 1, '%'],
+    ['distortion', 'Distortion', 0, 0, 80, 1, '%'],
+    ['compression', 'Compression', 1, 1, 8, 0.1, ':1'],
+];
+
+const LIBRARY_ROLE_FX_STORAGE_KEY = 'tts-story-library-role-fx-presets';
+
+function libraryRoleFxPresets() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(LIBRARY_ROLE_FX_STORAGE_KEY) || '[]');
+        if (Array.isArray(saved)) {
+            return LIBRARY_ROLE_FX_PRESETS.concat(saved.filter(preset =>
+                typeof preset?.id === 'string' && typeof preset.name === 'string' && preset.effects
+            ));
+        }
+    } catch { /* Presets are still available when local storage is unavailable. */ }
+    return LIBRARY_ROLE_FX_PRESETS;
+}
+
+function libraryRoleFxPresetOptions(presets, selectedId) {
+    return '<option value="">Custom settings</option>' + presets.map(({ id, name }) =>
+        `<option value="${libraryEscapeAttr(id)}"${id === selectedId ? ' selected' : ''}>${escapeHtml(name)}</option>`
+    ).join('');
+}
+
+function renderLibraryRoleEffects({ effects, mixedEffects }) {
+    const values = mixedEffects ? {} : effects;
+    const presets = libraryRoleFxPresets();
+    const selected = mixedEffects ? '' : presets.find(preset =>
+        LIBRARY_ROLE_FX_CONTROLS.every(([key, , fallback]) => (values[key] ?? fallback) === (preset.effects[key] ?? fallback))
+    )?.id;
+    const controls = LIBRARY_ROLE_FX_CONTROLS.map(([key, name, fallback, min, max, step, unit]) => {
+        const value = Number.isFinite(values[key]) ? values[key] : fallback;
+        const slider = key === 'speed' || key === 'pitch';
+        return `<label class="library-role-fx-field">
+            <span>${name}</span>
+            <input type="${slider ? 'range' : 'number'}" ${slider ? `class="bulk-${key}-slider"` : ''}
+                data-fx-param="${key}" min="${min}" max="${max}" step="${step}" value="${value}" required>
+            <span>${slider ? `<output>${value}</output> ` : ''}${unit}</span>
+        </label>`;
+    });
+    return `
+        <div class="library-role-fx">
+            <label class="library-role-fx-preset">Preset
+                <select class="library-role-fx-presets">${libraryRoleFxPresetOptions(presets, selected)}</select>
+            </label>
+            <div class="library-role-fx-controls">${controls.slice(0, 5).join('')}</div>
+            <details class="library-role-fx-advanced">
+                <summary>More effects</summary>
+                <div class="library-role-fx-controls">${controls.slice(5).join('')}</div>
+            </details>
+            <div class="bulk-fx-actions">
+                <button type="button" class="btn btn-sm btn-ghost library-role-fx-preview">Preview FX</button>
+                <button type="button" class="btn btn-sm btn-secondary bulk-speaker-apply-fx">Apply FX</button>
+                <button type="button" class="btn btn-sm btn-ghost library-role-fx-save">Save preset</button>
+            </div>
+            <div class="library-role-fx-status" role="status">${mixedEffects ? 'This role has different effects across its chunks.' : ''}</div>
+        </div>
+    `;
+}
+
+function wireLibraryRoleEffects(jobId, chunks, body) {
+    const chunksBySpeaker = new Map();
+    chunks.forEach(chunk => {
+        const speaker = chunk.speaker || 'default';
+        if (!chunksBySpeaker.has(speaker)) chunksBySpeaker.set(speaker, []);
+        chunksBySpeaker.get(speaker).push(chunk);
+    });
+    body.querySelectorAll('.library-role-fx').forEach(panel => {
+        const speaker = panel.closest('.bulk-speaker-card').dataset.speaker;
+        const speakerChunks = chunksBySpeaker.get(speaker) || [];
+        const preset = panel.querySelector('.library-role-fx-presets');
+        const fields = Array.from(panel.querySelectorAll('[data-fx-param]'));
+        const status = panel.querySelector('.library-role-fx-status');
+        const preview = panel.querySelector('.library-role-fx-preview');
+        const apply = panel.querySelector('.bulk-speaker-apply-fx');
+        const readEffects = () => {
+            const invalid = fields.find(input => !input.value || !input.validity.valid);
+            if (invalid) {
+                if (invalid.closest('details')) invalid.closest('details').open = true;
+                invalid.reportValidity();
+                return null;
+            }
+            return Object.fromEntries(fields.map(input => [input.dataset.fxParam, input.valueAsNumber]));
+        };
+        const updateOutputs = () => {
+            fields.forEach(input => {
+                const output = input.parentElement.querySelector('output');
+                if (output) output.value = input.value;
+            });
+        };
+        panel.addEventListener('input', event => {
+            if (!event.target.matches('[data-fx-param]')) return;
+            preset.value = '';
+            updateOutputs();
+        });
+        preset.addEventListener('change', () => {
+            const choice = libraryRoleFxPresets().find(item => item.id === preset.value);
+            if (!choice) return;
+            fields.forEach(input => {
+                const key = input.dataset.fxParam;
+                const fallback = LIBRARY_ROLE_FX_CONTROLS.find(control => control[0] === key)[2];
+                input.value = choice.effects[key] ?? fallback;
+            });
+            updateOutputs();
+        });
+        panel.querySelector('.library-role-fx-save').addEventListener('click', () => {
+            const effects = readEffects();
+            if (!effects) return;
+            const name = window.prompt('Name this audio effects preset')?.trim().slice(0, 80);
+            if (!name) return;
+            const id = `custom:${name}`;
+            const saved = libraryRoleFxPresets().filter(item => item.id.startsWith('custom:'));
+            if (saved.some(item => item.id === id) && !window.confirm(`Replace “${name}”?`)) return;
+            try {
+                const updated = saved.filter(item => item.id !== id).concat({ id, name, effects });
+                localStorage.setItem(LIBRARY_ROLE_FX_STORAGE_KEY, JSON.stringify(updated));
+                body.querySelectorAll('.library-role-fx-presets').forEach(select => {
+                    select.innerHTML = libraryRoleFxPresetOptions(libraryRoleFxPresets(), select === preset ? id : select.value);
+                });
+                status.textContent = 'Preset saved in this browser.';
+            } catch {
+                status.textContent = 'Could not save this preset in the browser.';
+            }
+        });
+        preview.addEventListener('click', () => {
+            const effects = readEffects();
+            if (!effects) return;
+            const sample = speakerChunks.find(chunk => chunk.file_url && chunk.duration_seconds >= 2)
+                || speakerChunks.find(chunk => chunk.file_url);
+            if (!sample) {
+                status.textContent = 'This role has no audio available to preview.';
+                return;
+            }
+            playLibraryFxPreview(jobId, sample.id, preview, { effects }, 'role-fx/preview');
+        });
+        apply.addEventListener('click', async () => {
+            const effects = readEffects();
+            if (!effects || !speakerChunks.length) return;
+            if (libraryRoleFxBusyJobs.has(jobId)) {
+                status.textContent = 'Wait for the current effects to finish applying.';
+                return;
+            }
+            libraryRoleFxBusyJobs.add(jobId);
+            apply.disabled = true;
+            status.textContent = `Applying effects to ${speakerChunks.length} chunks…`;
+            setLibraryRecompileButtonState(true);
+            try {
+                await requestLibraryReviewRestore(jobId);
+                const response = await fetch(`/api/jobs/${jobId}/review/role-fx`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ chunk_ids: speakerChunks.map(chunk => chunk.id), effects }),
+                });
+                if (response.status === 404 || response.status === 405) {
+                    throw new Error('Restart TTS-Story to enable the new audio effects.');
+                }
+                const result = await response.json();
+                if (chunkReviewModalJobId === jobId) {
+                    const byId = new Map(speakerChunks.map(chunk => [chunk.id, chunk]));
+                    (result.chunks || []).forEach(chunk => {
+                        Object.assign(byId.get(chunk.id) || {}, chunk);
+                        updateLibraryCompletedChunk(chunk.id, chunk);
+                    });
+                }
+                if (!response.ok || !result.success) throw new Error(result.error || 'Could not apply effects.');
+                const failed = result.failed_chunk_ids.length;
+                status.textContent = `Updated ${result.processed} of ${speakerChunks.length} chunks.`
+                    + (failed ? ` ${failed} failed.` : '') + ' Recompile audio to update the exported files.';
+            } catch (error) {
+                status.textContent = error.message || 'Could not apply effects.';
+            } finally {
+                libraryRoleFxBusyJobs.delete(jobId);
+                apply.disabled = false;
+                if (chunkReviewModalJobId === jobId) await refreshLibraryRecompileState(jobId);
+            }
+        });
+    });
+}
+
 // FX button state helpers
 function updateChunkApplyFxButtonState(slider) {
     const card = slider.closest('.library-chunk-card');
@@ -5553,28 +5896,15 @@ function updateChunkApplyFxButtonState(slider) {
     if (previewBtn) previewBtn.disabled = !hasChanges;
 }
 
-function updateBulkApplyFxButtonState(slider) {
-    const card = slider.closest('.bulk-speaker-card');
-    if (!card) return;
-    
-    const speedSlider = card.querySelector('.bulk-speed-slider');
-    const pitchSlider = card.querySelector('.bulk-pitch-slider');
-    const applyBtn = card.querySelector('.bulk-speaker-apply-fx');
-    
-    if (!applyBtn) return;
-    
-    const speed = parseFloat(speedSlider?.value || 1.0);
-    const pitch = parseFloat(pitchSlider?.value || 0);
-    
-    // Enable if either value is changed from default
-    const hasChanges = Math.abs(speed - 1.0) > 0.005 || Math.abs(pitch) > 0.1;
-    applyBtn.disabled = !hasChanges;
-}
-
 async function triggerChunkPreviewFx(jobId, chunkId, button) {
     const card = button.closest('.library-chunk-card');
     if (!card) return;
-    
+    const speed = Number(card.querySelector('.chunk-speed-slider')?.value || 1);
+    const pitch = Number(card.querySelector('.chunk-pitch-slider')?.value || 0);
+    await playLibraryFxPreview(jobId, chunkId, button, { speed, pitch }, 'preview-fx');
+}
+
+async function playLibraryFxPreview(jobId, chunkId, button, settings, endpoint) {
     // If already previewing, stop it
     if (previewAudio && previewButton === button) {
         stopPreviewAudio();
@@ -5585,13 +5915,8 @@ async function triggerChunkPreviewFx(jobId, chunkId, button) {
     stopPreviewAudio();
     stopLibraryChunkAudio();
     
-    const speedSlider = card.querySelector('.chunk-speed-slider');
-    const pitchSlider = card.querySelector('.chunk-pitch-slider');
-    
-    const speed = parseFloat(speedSlider?.value || 1.0);
-    const pitch = parseFloat(pitchSlider?.value || 0);
-    
     const originalText = button.textContent;
+    const token = libraryReviewRequestToken;
     if (!button.dataset.originalText) {
         button.dataset.originalText = originalText;
     }
@@ -5599,19 +5924,23 @@ async function triggerChunkPreviewFx(jobId, chunkId, button) {
     button.disabled = true;
     
     try {
-        const response = await fetch(`/api/jobs/${jobId}/review/preview-fx`, {
+        const response = await fetch(`/api/jobs/${jobId}/review/${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chunk_id: chunkId, speed, pitch }),
+            body: JSON.stringify({ chunk_id: chunkId, ...settings }),
         });
         
         if (!response.ok) {
+            if (response.status === 405 || (response.status === 404 && !response.headers.get('content-type')?.includes('application/json'))) {
+                throw new Error('Restart TTS-Story to enable the new audio effects.');
+            }
             const data = await response.json();
             throw new Error(data.error || 'Failed to preview effects');
         }
         
         // Get the audio blob and play it
         const blob = await response.blob();
+        if (token !== libraryReviewRequestToken || !button.isConnected) return;
         const audioUrl = URL.createObjectURL(blob);
         
         previewAudio = new Audio(audioUrl);
@@ -5621,30 +5950,19 @@ async function triggerChunkPreviewFx(jobId, chunkId, button) {
         button.disabled = false;
         button.classList.add('previewing');
         
-        previewAudio.addEventListener('ended', () => {
-            stopPreviewAudio();
-            button.textContent = button.dataset.originalText;
-            button.disabled = false;
-            // Re-check if button should be enabled based on slider values
-            updateChunkApplyFxButtonState(speedSlider);
-        });
+        const audio = previewAudio;
+        const finish = () => { if (previewAudio === audio) stopPreviewAudio(); };
+        audio.addEventListener('ended', finish);
+        audio.addEventListener('error', finish);
         
-        previewAudio.addEventListener('error', (err) => {
-            console.error('Preview playback error:', err);
-            stopPreviewAudio();
-            button.textContent = originalText;
-            button.disabled = false;
-            updateChunkApplyFxButtonState(speedSlider);
-        });
-        
-        await previewAudio.play();
+        await audio.play();
         
     } catch (error) {
         console.error('Preview FX error:', error);
-        alert(error.message || 'Failed to preview effects');
+        if (token === libraryReviewRequestToken) alert(error.message || 'Failed to preview effects');
+        if (previewButton === button) stopPreviewAudio();
         button.textContent = originalText;
         button.disabled = false;
-        updateChunkApplyFxButtonState(speedSlider);
     }
 }
 
@@ -5658,10 +5976,15 @@ function stopPreviewAudio() {
         previewAudio = null;
     }
     if (previewButton) {
-        previewButton.classList.remove('previewing');
-        previewButton.disabled = false;
-        previewButton.textContent = previewButton.dataset.originalText || 'Preview';
+        const button = previewButton;
         previewButton = null;
+        button.classList.remove('previewing');
+        button.disabled = false;
+        button.textContent = button.dataset.originalText || 'Preview';
+        if (button.classList.contains('library-chunk-preview-fx')) {
+            const slider = button.closest('.library-chunk-card')?.querySelector('.chunk-speed-slider');
+            if (slider) updateChunkApplyFxButtonState(slider);
+        }
     }
 }
 
@@ -5728,86 +6051,7 @@ async function triggerChunkApplyFx(jobId, chunkId, button) {
     }
 }
 
-async function triggerBulkSpeakerApplyFx(jobId, speaker, chunks, button) {
-    const card = button.closest('.bulk-speaker-card');
-    if (!card) return;
-    
-    const speedSlider = card.querySelector('.bulk-speed-slider');
-    const pitchSlider = card.querySelector('.bulk-pitch-slider');
-    
-    const speed = parseFloat(speedSlider?.value || 1.0);
-    const pitch = parseFloat(pitchSlider?.value || 0);
-    
-    // Get all chunks for this speaker
-    const speakerChunks = chunks.filter(c => (c.speaker || 'default') === speaker);
-    if (speakerChunks.length === 0) {
-        alert('No chunks found for this speaker.');
-        return;
-    }
-    
-    button.disabled = true;
-    button.textContent = `Applying to ${speakerChunks.length}…`;
-    
-    try {
-        // First restore the job to review mode if not already
-        await fetch(`/api/library/${jobId}/restore-review`, { method: 'POST' });
 
-        const chunksFx = speakerChunks.map(c => ({
-            chunk_id: c.id,
-            speed,
-            pitch
-        }));
-        
-        const response = await fetch(`/api/jobs/${jobId}/review/apply-fx`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chunks: chunksFx }),
-        });
-        
-        const data = await response.json();
-        if (!data.success) {
-            throw new Error(data.error || 'Failed to apply effects');
-        }
-        
-        // Show success feedback
-        button.textContent = `Applied to ${data.processed}!`;
-        
-        // Update status for each chunk
-        speakerChunks.forEach(c => {
-            updateLibraryChunkStatus(c.id, 'completed');
-            
-            // Update audio player URL to bust cache
-            const chunkCard = document.querySelector(`.library-chunk-card[data-chunk-id="${c.id}"]`);
-            if (chunkCard) {
-                const playBtn = chunkCard.querySelector('.library-chunk-play');
-                if (playBtn) {
-                    const currentUrl = playBtn.getAttribute('data-audio-url');
-                    if (currentUrl) {
-                        const baseUrl = currentUrl.split('?')[0];
-                        playBtn.setAttribute('data-audio-url', `${baseUrl}?t=${Date.now()}`);
-                    }
-                }
-            }
-        });
-        
-        // Reset sliders to default
-        if (speedSlider) speedSlider.value = 1.0;
-        if (pitchSlider) pitchSlider.value = 0;
-        card.querySelector('.bulk-speed-value').textContent = '1.0x';
-        card.querySelector('.bulk-pitch-value').textContent = '0';
-        
-        setTimeout(() => {
-            button.textContent = 'Apply FX';
-            button.disabled = true;
-        }, 2000);
-        
-    } catch (error) {
-        console.error('Bulk apply FX error:', error);
-        alert(error.message || 'Failed to apply effects');
-        button.textContent = 'Apply FX';
-        button.disabled = false;
-    }
-}
 
 // ─── Library Alt Word Registry ───────────────────────────────────────────────
 // Reuses the full AWR modal from index.html (awr-entry-overlay / awr-modal).
@@ -5976,6 +6220,7 @@ function _ensureLibraryAwrEntryModal() {
                                     <option value="gemini_tts">Gemini 3.8 Flash TTS · Cloud</option>
                                     <option value="gemini_tts_lite">Gemini 3.8 Flash-Lite TTS · Cloud</option>
                                     <option value="openai_tts">OpenAI-compatible TTS</option>
+                                    <option value="fish_audio">Fish Audio</option>
                                     <option value="localai_tts">LocalAI TTS</option>
                                 </select>
                             </div>
@@ -6022,7 +6267,9 @@ function _ensureLibraryAwrEntryModal() {
             const resp = await fetch('/api/preview', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text, tts_engine: engine, voice, lang_code: 'a' }),
+                body: JSON.stringify(engine === 'fish_audio'
+                    ? {text, tts_engine: engine, audio_prompt_path: voice}
+                    : {text, tts_engine: engine, voice, lang_code: 'a'}),
             });
             const data = await resp.json();
             if (!data.success) { statusEl.textContent = data.error || 'Error'; return; }
@@ -6062,7 +6309,7 @@ async function _libAwrPopulateVoices(engineName) {
     select.innerHTML = '<option value="">-- Select voice --</option>';
 
     const norm = (engineName || '').toLowerCase().replace(/[_-]/g, '');
-    const usesPrompts = norm.includes('chatterbox') || norm.includes('voxcpm')
+    const usesPrompts = norm === 'fishaudio' || norm.includes('chatterbox') || norm.includes('voxcpm')
         || (norm.includes('pockettts') && !norm.includes('pocketttspreset'))
         || (norm.includes('qwen3') && norm.includes('clone'))
         || (norm.includes('omnivoice') && norm.includes('clone'))

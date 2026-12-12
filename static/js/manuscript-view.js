@@ -3,7 +3,8 @@
 
    The textarea #input-text stays the single source of truth:
    - "Raw tags" is the textarea itself.
-   - "Script" is a read-only rendering of it, parsed like src/text_processor.py
+   - "Script" groups passages by heading and edits speaker tags in the textarea.
+     Passages are parsed like src/text_processor.py
      (speaker blocks with an optional [direction] prefix) and app.py's section
      heading detector, so what you read is what gets narrated.
    This file also wires the rest of the manuscript chrome: the view toggle, the
@@ -18,15 +19,23 @@ const manuscriptViewState = {
     initialized: false,
     view: 'raw',
     renderedKey: null,
+    renderedFilterKey: null,
     renderTimer: null,
     parseCacheText: null,
     parseCacheResult: null,
+    script: null,
+    chapter: '',
+    role: '',
+    selecting: false,
+    selectedSegments: new Map(),
+    context: null,
     lastTextEmpty: true,
     savedAt: null,
     savedText: null,
     dirty: false,
     uploadTimer: null,
     castEventSeen: false,
+    castDirty: false,
     castSpeakers: []
 };
 
@@ -36,6 +45,12 @@ const manuscriptViewState = {
 
 /** Mirrors app.py _build_section_heading_pattern for one line of text. */
 function manuscriptHeadingPattern(headings) {
+    const aliases = {
+        chapter: String.raw`глава(?=[ \t]*(?:[:№]|\d)|[ \t]+(?:[IVXLCDM]+\b|(?:первая|вторая|третья|четв[её]ртая|пятая|шестая|седьмая|восьмая|девятая|десятая)(?!\p{L})))`,
+        part: String.raw`часть(?=[ \t]*(?:[:№]|\d)|[ \t]+[IVXLCDM]+\b)`,
+        prologue: String.raw`пролог(?!\p{L})`,
+        epilogue: String.raw`эпилог(?!\p{L})`,
+    };
     const keywords = [];
     (Array.isArray(headings) ? headings : []).forEach(heading => {
         const word = String(heading || '').trim().toLowerCase();
@@ -44,12 +59,15 @@ function manuscriptHeadingPattern(headings) {
     const parts = keywords.map(word => {
         const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+');
         const last = word[word.length - 1];
-        if (/[a-z]/i.test(last)) return `${escaped}(?![^\\W\\d_])`;
+        if (/[a-z]/i.test(last)) {
+            const keyword = `${escaped}(?!\\p{L})`;
+            return Object.hasOwn(aliases, word) ? `(?:${keyword}|${aliases[word]})` : keyword;
+        }
         if (/[0-9_]/.test(last)) return `${escaped}\\b`;
         return escaped;
     }).filter(Boolean);
     if (!parts.length) return null;
-    return new RegExp(`^\\s*(?:\\[[^\\]]+\\]\\s*)*((?:${parts.join('|')})[^\\n\\r]*)$`, 'i');
+    return new RegExp(`^[ \\t]*(?:\\[[^\\]\\r\\n]+\\]\\s*)*(?:#{1,6}[ \\t]+)?((?:${parts.join('|')})[^\\n\\r]*)$`, 'iu');
 }
 
 /**
@@ -126,6 +144,7 @@ function manuscriptParseSegments(text) {
         const content = source.slice(opener.end, close.pos);
         segments.push({
             start: tag.pos,
+            speakerStart: opener.pos,
             end: close.end,
             contentStart: opener.end,
             contentEnd: close.pos,
@@ -149,6 +168,7 @@ function manuscriptParseCached(text) {
 function manuscriptCleanHeading(value) {
     return String(value || '')
         .replace(/\[[^\]]+\]/g, '')
+        .replace(/^\s*#{1,6}\s+/, '')
         .replace(/\s*\*{3}(?:\*{3})*\s*$/, '')
         .replace(/\s+/g, ' ')
         .trim();
@@ -234,7 +254,7 @@ function manuscriptBuildBlocks(text, parsed, headingRe) {
         let labelled = false;
         manuscriptSplitParagraphs(content, segment.contentStart, headingRe).forEach(item => {
             if (item.kind === 'heading') {
-                blocks.push({ type: 'heading', start: item.start, end: item.end, heading: item.text });
+                blocks.push({ type: 'heading', start: item.start, end: item.end, heading: item.text, headingSegment: segment });
                 return;
             }
             if (isPauseOnly(item.text)) {
@@ -247,6 +267,7 @@ function manuscriptBuildBlocks(text, parsed, headingRe) {
                 end: item.end,
                 text: item.text,
                 speaker: segment.speaker,
+                segment,
                 direction: labelled ? '' : segment.direction,
                 label: !labelled
             });
@@ -255,6 +276,93 @@ function manuscriptBuildBlocks(text, parsed, headingRe) {
     });
     pushGap(cursor, text.length);
     return blocks;
+}
+
+function manuscriptBuildChapters(blocks) {
+    const chapters = [];
+    let chapter;
+    for (const block of blocks) {
+        if (!chapter || block.type === 'heading') {
+            chapter = { title: block.heading ? manuscriptCleanHeading(block.heading) : '', blocks: [], replies: [] };
+            chapters.push(chapter);
+        }
+        if (block.segment) chapter.replies.push(chapter.blocks.length);
+        chapter.blocks.push(block);
+    }
+    if (chapters.length > 1 && !chapters[0].title) chapters[0].title = 'Before the first heading';
+    return chapters;
+}
+
+function manuscriptReplaceRoles(text, segments, role) {
+    const parts = [];
+    let cursor = 0;
+    for (const segment of [...new Set(segments)].sort((a, b) => a.speakerStart - b.speakerStart)) {
+        if (segment.speaker === role) continue;
+        const content = text.slice(segment.contentStart, segment.contentEnd);
+        // A closing tag in the passage would shorten the reassigned speaker block.
+        if (content.includes(`[/${role}]`)) return null;
+        parts.push(text.slice(cursor, segment.speakerStart), `[${role}]`, content, `[/${role}]`);
+        cursor = segment.end;
+    }
+    return parts.join('') + text.slice(cursor);
+}
+
+function manuscriptPrepChapters(script, includeFront = false) {
+    const { text } = script;
+    const boundaries = script.chapters.filter(chapter => chapter.blocks[0].type === 'heading').map(chapter => {
+        const heading = chapter.blocks[0];
+        const segment = heading.headingSegment;
+        if (!segment) return { position: heading.start, opening: '', closing: '', title: chapter.title };
+        if (!text.slice(segment.contentStart, heading.start).trim()) {
+            return { position: segment.start, opening: '', closing: '', title: chapter.title };
+        }
+        // A narrator tag can span more than one chapter. At a cut inside it,
+        // use the original opening, closing and direction on the retained side.
+        return {
+            position: heading.start,
+            opening: text.slice(segment.start, segment.contentStart),
+            closing: text.slice(segment.contentEnd, segment.end),
+            title: chapter.title
+        };
+    });
+    if (includeFront && text.slice(0, boundaries[0]?.position ?? text.length).trim()) {
+        boundaries.unshift({position: 0, opening: '', closing: '', title: boundaries.length ? 'Title' : 'Full Story'});
+    }
+    return boundaries.map((start, index) => {
+        const end = boundaries[index + 1] || { position: text.length, opening: '', closing: '' };
+        return {
+            title: start.title,
+            start,
+            end,
+            content: start.opening + text.slice(start.position, end.position).trim() + end.closing
+        };
+    });
+}
+
+function manuscriptApplyPreparedChapters(text, chapters, sections, outputs) {
+    const byChapter = chapters.map(() => []);
+    sections.forEach((section, index) => byChapter[section.chapter_index].push(outputs[index]));
+    const parts = [];
+    let previousEnd = { position: 0, opening: '' };
+    chapters.forEach(({ start, end }, index) => {
+        if (start.position !== previousEnd.position) {
+            parts.push(previousEnd.opening, text.slice(previousEnd.position, start.position), start.closing, '\n\n');
+        } else if (index > 0) {
+            parts.push('\n\n');
+        }
+        parts.push(byChapter[index].join('\n\n').trim());
+        previousEnd = end;
+    });
+    if (previousEnd.position < text.length) {
+        parts.push('\n\n', previousEnd.opening, text.slice(previousEnd.position));
+    }
+    return parts.join('');
+}
+
+function manuscriptChapterWords(text) {
+    const prose = text.replace(/\[(direction|emotion)\][\s\S]*?\[\/\1\]/gi, ' ')
+        .replace(/\[\/?[a-z0-9_-]+\]/gi, ' ');
+    return (prose.normalize('NFKC').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).join(' ');
 }
 
 function manuscriptPauseSeconds(marker) {
@@ -306,7 +414,7 @@ function manuscriptAppendProse(target, value) {
     if (last < text.length) target.appendChild(document.createTextNode(text.slice(last)));
 }
 
-function manuscriptBlockElement(block, order) {
+function manuscriptBlockElement(block, order, { context = false } = {}) {
     const row = document.createElement('div');
     row.className = 'mv-row';
     row.dataset.start = String(block.start);
@@ -316,7 +424,7 @@ function manuscriptBlockElement(block, order) {
         row.classList.add('mv-heading');
         const gutter = document.createElement('span');
         gutter.className = 'mv-gutter';
-        const body = document.createElement('div');
+        const body = document.createElement('h2');
         body.className = 'mv-heading-text';
         const { kicker, title } = manuscriptSplitHeading(block.heading);
         if (kicker) {
@@ -331,7 +439,7 @@ function manuscriptBlockElement(block, order) {
         titleEl.textContent = title || kicker;
         body.appendChild(titleEl);
         row.append(gutter, body);
-        row.title = 'Section heading · click to edit in Raw tags';
+        if (!context) row.title = 'Section heading · click to edit in Raw tags';
         return row;
     }
 
@@ -372,56 +480,348 @@ function manuscriptBlockElement(block, order) {
     row.style.setProperty('--mv-spk', manuscriptSpeakerColor(block.speaker, order));
     let gutter;
     if (block.label) {
-        gutter = document.createElement('button');
-        gutter.type = 'button';
-        gutter.className = 'mv-gutter mv-speaker';
-        gutter.dataset.speaker = block.speaker;
+        gutter = document.createElement(context ? 'span' : 'button');
+        gutter.className = 'mv-gutter';
         gutter.textContent = block.speaker;
-        gutter.title = `${block.speaker} · open in Cast`;
+        if (!context) {
+            gutter.type = 'button';
+            gutter.classList.add('mv-speaker');
+            gutter.dataset.speaker = block.speaker;
+            gutter.title = `${block.speaker} · open in Cast`;
+        }
     } else {
         row.classList.add('is-continued');
         gutter = document.createElement('span');
         gutter.className = 'mv-gutter';
     }
+    const passage = block.segment ? document.createElement('button') : body;
+    if (block.segment) {
+        passage.type = 'button';
+        passage.className = 'mv-reply';
+        if (!context) passage.title = 'Open chapter context and change role';
+        body.appendChild(passage);
+    }
     if (block.direction) {
         const direction = document.createElement('span');
         direction.className = 'mv-direction';
         direction.textContent = block.direction.replace(/\s+/g, ' ');
-        body.appendChild(direction);
+        passage.appendChild(direction);
     }
-    const prose = document.createElement('p');
+    const prose = document.createElement(block.segment ? 'span' : 'p');
     prose.className = 'mv-prose';
     manuscriptAppendProse(prose, block.text);
-    body.appendChild(prose);
+    passage.appendChild(prose);
     row.append(gutter, body);
     return row;
 }
 
-function manuscriptRender(force = false) {
-    const container = document.getElementById('manuscript-script-view');
-    const textarea = manuscriptGetTextarea();
-    if (!container || !textarea) return;
-    const text = textarea.value || '';
+function manuscriptSetOptions(select, options, value) {
+    if (options.length !== select.options.length || options.some(([key, label], index) => {
+        const option = select.options[index];
+        return option.value !== key || option.text !== label;
+    })) {
+        select.replaceChildren(...options.map(([key, label]) => new Option(label, key)));
+    }
+    select.value = value;
+}
+
+function manuscriptGetScript(text) {
     const headings = typeof getEnabledSectionHeadings === 'function'
         ? getEnabledSectionHeadings()
         : MANUSCRIPT_DEFAULT_HEADINGS;
-    const headingRe = manuscriptHeadingPattern(headings);
+    const headingKey = JSON.stringify(headings);
+    const previous = manuscriptViewState.script;
+    if (previous?.text === text && previous.headingKey === headingKey) return previous;
+
     const parsed = manuscriptParseCached(text);
-    const order = manuscriptSpeakerOrder(parsed);
-    const key = `${text}\u0001${order.join(',')}\u0001${headingRe ? headingRe.source : ''}`;
-    if (!force && key === manuscriptViewState.renderedKey) return;
+    const roles = [...new Set(parsed.segments.filter(segment => segment.narrated).map(segment => segment.speaker))];
+    const chapters = manuscriptBuildChapters(manuscriptBuildBlocks(text, parsed, manuscriptHeadingPattern(headings)));
+    const script = { text, headingKey, roles, chapters, parsed };
+    manuscriptViewState.script = script;
+    return script;
+}
+
+function manuscriptKnownRoles(script) {
+    const copied = typeof projectRoleTags !== 'undefined' ? projectRoleTags : [];
+    return [...new Set([...script.roles, ...copied])];
+}
+
+function manuscriptUpdateRoleSelection(script) {
+    const state = manuscriptViewState;
+    const roles = manuscriptKnownRoles(script);
+    const toggle = document.getElementById('manuscript-select-passages');
+    toggle.hidden = !script.roles.length || roles.length < 2;
+    if (toggle.hidden) {
+        state.selecting = false;
+        state.selectedSegments.clear();
+    }
+    toggle.setAttribute('aria-pressed', String(state.selecting));
+    toggle.textContent = state.selecting ? 'Done selecting' : 'Select passages';
+    document.getElementById('manuscript-bulk-role-form').hidden = !state.selecting;
+    const count = state.selectedSegments.size;
+    document.getElementById('manuscript-selection-count').textContent = `${count} selected`;
+    document.getElementById('manuscript-clear-selection').disabled = count === 0;
+    const role = document.getElementById('manuscript-bulk-role');
+    manuscriptSetOptions(role, [['', 'Choose role'], ...roles.map(name => [name, name])], role.value);
+    if (role.selectedIndex < 0) role.value = '';
+    document.getElementById('manuscript-bulk-apply').disabled = !role.value ||
+        ![...state.selectedSegments.values()].some(segment => segment.speaker !== role.value);
+}
+
+function manuscriptSyncRows(container, column, nextRows) {
+    const { rows, first, visible } = manuscriptVisibleRows(container);
+    const retained = new Set(nextRows);
+    const previousAnchor = visible.find(row => retained.has(row)) || visible[0];
+    const anchor = retained.has(previousAnchor) ? previousAnchor : previousAnchor && nextRows.find(row =>
+        row.dataset.chapter === previousAnchor.dataset.chapter && row.dataset.block === previousAnchor.dataset.block
+    );
+    const viewportTop = container.getBoundingClientRect().top;
+    const anchorTop = anchor ? previousAnchor.getBoundingClientRect().top : viewportTop;
+    const chapter = visible[0]?.dataset.chapter;
+    const fallback = !anchor && (
+        nextRows.find(row => row.dataset.chapter === chapter && row.classList.contains('mv-heading'))
+        || Array.from(rows).slice(first).find(row => retained.has(row))
+        || nextRows.at(-1)
+    );
+
+    // Keep surviving rows connected so content-visibility retains their measured heights.
+    for (const row of Array.from(column.children)) {
+        if (!retained.has(row)) row.remove();
+    }
+    let child = column.firstElementChild;
+    for (const row of nextRows) {
+        if (row === child) child = child.nextElementSibling;
+        else column.insertBefore(row, child);
+    }
+    const target = anchor || fallback;
+    if (target) container.scrollTop += target.getBoundingClientRect().top - anchorTop;
+}
+
+function manuscriptRender({ force = false, keepRolePosition = false } = {}) {
+    const container = document.getElementById('manuscript-script-view');
+    const textarea = manuscriptGetTextarea();
+    if (!container || !textarea) return;
+    const previous = manuscriptViewState.renderedScript;
+    const script = manuscriptGetScript(textarea.value);
+    if (script !== previous) manuscriptViewState.selectedSegments.clear();
+    manuscriptUpdateRoleSelection(script);
+    const { chapters, roles } = script;
+    const role = manuscriptViewState.role;
+    if ((!role && manuscriptViewState.chapter === '') || Number(manuscriptViewState.chapter) >= chapters.length) {
+        manuscriptViewState.chapter = '0';
+    }
+    const chapter = manuscriptViewState.chapter;
+    const order = manuscriptSpeakerOrder(script.parsed);
+    const filterKey = JSON.stringify([role, chapter]);
+    const selecting = manuscriptViewState.selecting;
+    const key = JSON.stringify([filterKey, order, selecting]);
+    if (!force && script === previous && key === manuscriptViewState.renderedKey) return;
+    const reuseRows = (keepRolePosition || script === previous) && filterKey === manuscriptViewState.renderedFilterKey;
+    manuscriptViewState.renderedFilterKey = filterKey;
     manuscriptViewState.renderedKey = key;
+    manuscriptViewState.renderedScript = script;
+
+    const roleSelect = document.getElementById('manuscript-role-filter');
+    const chapterSelect = document.getElementById('manuscript-chapter-filter');
+    const filterRoles = role && !roles.includes(role) ? [...roles, role] : roles;
+    manuscriptSetOptions(roleSelect, [['', 'All roles'], ...filterRoles.map(name => [name, name])], role);
+    roleSelect.disabled = !filterRoles.length;
+    const options = chapters.map((section, index) => [String(index), section.title || 'Manuscript']);
+    if (role && chapters.length > 1) options.unshift(['', 'All chapters']);
+    if (chapter === '' && chapters.length === 1) options[0][0] = '';
+    manuscriptSetOptions(chapterSelect, options, chapter);
+    chapterSelect.disabled = options.length < 2;
 
     const scrollTop = container.scrollTop;
-    const column = document.createElement('div');
+    const existingColumn = reuseRows ? container.firstElementChild : null;
+    const column = existingColumn || document.createElement('div');
     column.className = 'mv-column';
-    const fragment = document.createDocumentFragment();
-    manuscriptBuildBlocks(text, parsed, headingRe).forEach(block => {
-        fragment.appendChild(manuscriptBlockElement(block, order));
+    const oldRows = new Map(Array.from(existingColumn?.children || [], row => [
+        `${row.dataset.chapter}:${row.dataset.block}`, row
+    ]));
+    const nextRows = [];
+    let matches = 0;
+    chapters.forEach((section, chapterIndex) => {
+        if (chapter !== '' && Number(chapter) !== chapterIndex) return;
+        const entries = role
+            ? section.replies.filter(index => section.blocks[index].speaker === role)
+            : section.blocks.map((_, index) => index);
+        if (!entries.length) return;
+        if (role && section.blocks[0].heading) entries.unshift(0);
+        else if (role && !section.blocks[0].heading && chapters.length > 1) {
+            const heading = oldRows.get(`${chapterIndex}:-1`) || document.createElement('h2');
+            heading.className = 'mv-filter-heading';
+            heading.dataset.chapter = chapterIndex;
+            heading.dataset.block = -1;
+            heading.textContent = section.title;
+            nextRows.push(heading);
+        }
+        for (const index of entries) {
+            const block = section.blocks[index];
+            const oldRow = oldRows.get(`${chapterIndex}:${index}`);
+            const oldBlock = previous?.chapters[chapterIndex]?.blocks[index];
+            const unchanged = oldRow && oldBlock && (block === oldBlock
+                || (block.type === oldBlock.type && block.speaker === oldBlock.speaker
+                    && block.text === oldBlock.text && block.direction === oldBlock.direction
+                    && block.heading === oldBlock.heading && block.marker === oldBlock.marker
+                    && block.label === oldBlock.label && Boolean(block.segment) === Boolean(oldBlock.segment)));
+            const row = unchanged ? oldRow : manuscriptBlockElement(block, order);
+            row.dataset.chapter = chapterIndex;
+            row.dataset.block = index;
+            if (unchanged) {
+                row.dataset.start = block.start;
+                row.dataset.end = block.end;
+                if (block.speaker) row.style.setProperty('--mv-spk', manuscriptSpeakerColor(block.speaker, order));
+            }
+            if (block.segment) {
+                matches += 1;
+                const firstChild = row.firstElementChild;
+                let checkbox = firstChild.classList.contains('mv-passage-checkbox') ? firstChild : null;
+                if (selecting) {
+                    if (!checkbox) {
+                        checkbox = document.createElement('input');
+                        checkbox.type = 'checkbox';
+                        checkbox.className = 'mv-passage-checkbox';
+                        row.classList.add('mv-selectable');
+                        row.prepend(checkbox);
+                    }
+                    checkbox.dataset.selectPassage = block.segment.speakerStart;
+                    checkbox.checked = manuscriptViewState.selectedSegments.has(block.segment.speakerStart);
+                    checkbox.setAttribute('aria-label', `Select ${block.speaker} block: ${block.text.slice(0, 60)}`);
+                } else if (checkbox) {
+                    checkbox.remove();
+                    row.classList.remove('mv-selectable');
+                }
+            }
+            nextRows.push(row);
+        }
     });
-    column.appendChild(fragment);
-    container.replaceChildren(column);
-    container.scrollTop = scrollTop;
+    document.getElementById('manuscript-filter-status').textContent = role
+        ? (matches ? `${matches} ${matches === 1 ? 'passage' : 'passages'}` : 'No passages for this role')
+        : '';
+    if (existingColumn) {
+        manuscriptSyncRows(container, column, nextRows);
+    } else {
+        nextRows.forEach(row => column.appendChild(row));
+        container.replaceChildren(column);
+        container.scrollTop = scrollTop;
+    }
+    document.getElementById('manuscript-select-visible').disabled = !matches;
+}
+
+function manuscriptInitRoleSelection(container, textarea) {
+    const state = manuscriptViewState;
+    const role = document.getElementById('manuscript-bulk-role');
+    const setSelected = (checkbox, selected) => {
+        const { chapter, block } = checkbox.closest('.mv-row').dataset;
+        const segment = state.renderedScript.chapters[chapter].blocks[block].segment;
+        if (selected) state.selectedSegments.set(segment.speakerStart, segment);
+        else state.selectedSegments.delete(segment.speakerStart);
+    };
+    document.getElementById('manuscript-select-passages').addEventListener('click', () => {
+        state.selecting = !state.selecting;
+        if (!state.selecting) state.selectedSegments.clear();
+        manuscriptRender({ force: true });
+    });
+    container.addEventListener('change', event => {
+        const checkbox = event.target;
+        if (!checkbox.matches('.mv-passage-checkbox') || state.renderedScript.text !== textarea.value) return;
+        setSelected(checkbox, checkbox.checked);
+        container.querySelectorAll(`[data-select-passage="${checkbox.dataset.selectPassage}"]`).forEach(input => {
+            input.checked = checkbox.checked;
+        });
+        manuscriptUpdateRoleSelection(state.renderedScript);
+    });
+    document.getElementById('manuscript-select-visible').addEventListener('click', () => {
+        if (state.renderedScript.text !== textarea.value) return;
+        container.querySelectorAll('.mv-passage-checkbox').forEach(checkbox => {
+            checkbox.checked = true;
+            setSelected(checkbox, true);
+        });
+        manuscriptUpdateRoleSelection(state.renderedScript);
+    });
+    document.getElementById('manuscript-clear-selection').addEventListener('click', () => {
+        state.selectedSegments.clear();
+        manuscriptRender({ force: true });
+    });
+    role.addEventListener('change', () => manuscriptUpdateRoleSelection(state.renderedScript));
+    document.getElementById('manuscript-bulk-role-form').addEventListener('submit', event => {
+        event.preventDefault();
+        const script = state.renderedScript;
+        const speaker = role.value;
+        if (script.text !== textarea.value || !manuscriptKnownRoles(script).includes(speaker)) return;
+        const segments = [...state.selectedSegments.values()].filter(segment => segment.speaker !== speaker);
+        if (!segments.length) return;
+        const text = manuscriptReplaceRoles(script.text, segments, speaker);
+        if (text === null) {
+            showNotification('A selected passage contains a closing tag for this role. Review its tags in Raw tags.', 'error');
+            return;
+        }
+        textarea.value = text;
+        if (typeof dropReassignedProjectRoles === 'function') {
+            dropReassignedProjectRoles(segments.map(segment => segment.speaker), text);
+        }
+        state.selectedSegments.clear();
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        manuscriptRender({ keepRolePosition: true });
+        showNotification(`Changed ${segments.length} ${segments.length === 1 ? 'block' : 'blocks'} to ${speaker}.`, 'success');
+    });
+}
+
+function manuscriptInitChapterPrep(textarea) {
+    const button = document.getElementById('gemini-prep-chapters-btn');
+    const dialog = document.getElementById('manuscript-prep-chapters');
+    const list = document.getElementById('manuscript-prep-list');
+    const search = document.getElementById('manuscript-prep-search');
+    const count = document.getElementById('manuscript-prep-count');
+    const submit = document.getElementById('manuscript-prep-submit');
+    let script;
+    let chapters = [];
+    const updateCount = () => {
+        const selected = list.querySelectorAll('input:checked').length;
+        submit.disabled = selected === 0;
+        count.textContent = `${selected} selected`;
+    };
+    button.addEventListener('click', () => {
+        script = manuscriptGetScript(textarea.value);
+        chapters = manuscriptPrepChapters(script);
+        if (!chapters.length) {
+            showNotification('Enable a chapter heading or add a heading such as “Chapter 1” to the manuscript.', 'warning');
+            return;
+        }
+        const preset = document.getElementById('gemini-preset-select');
+        document.getElementById('manuscript-prep-prompt').textContent = `Prompt · ${preset.selectedOptions[0]?.text || 'Default prompt'}`;
+        list.replaceChildren(...chapters.map((chapter, index) => {
+            const label = document.createElement('label');
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.value = index;
+            label.append(checkbox, chapter.title);
+            return label;
+        }));
+        search.value = '';
+        list.scrollTop = 0;
+        updateCount();
+        dialog.showModal();
+        search.focus();
+    });
+    dialog.querySelector('.modal-close').addEventListener('click', () => dialog.close());
+    search.addEventListener('input', () => {
+        const query = search.value.trim().toLowerCase();
+        for (const label of list.children) label.hidden = !label.textContent.toLowerCase().includes(query);
+    });
+    list.addEventListener('change', updateCount);
+    document.getElementById('manuscript-prep-form').addEventListener('submit', event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        dialog.close();
+        if (manuscriptGetScript(textarea.value) !== script) {
+            showNotification('The manuscript or headings changed. Choose the chapters again.', 'warning');
+            return;
+        }
+        const selected = [...list.querySelectorAll('input:checked')].map(input => chapters[Number(input.value)]);
+        processWithGemini(button, { chapters: selected, roles: manuscriptKnownRoles(script) });
+    });
 }
 
 function manuscriptScheduleRender(delay = 150) {
@@ -435,6 +835,127 @@ function manuscriptScheduleRender(delay = 150) {
         manuscriptViewState.renderTimer = null;
         manuscriptRender();
     }, delay);
+}
+
+function manuscriptSelectContextPassage(index, { center = true } = {}) {
+    const context = manuscriptViewState.context;
+    const chapter = context.script.chapters[context.chapter];
+    const segment = chapter.blocks[index].segment;
+    const position = chapter.replies.indexOf(index);
+    const scroll = document.getElementById('manuscript-context-scroll');
+    context.index = index;
+    scroll.querySelector('.mv-reply[aria-current]')?.removeAttribute('aria-current');
+    const passage = scroll.querySelector(`[data-block="${index}"] .mv-reply`);
+    passage.setAttribute('aria-current', 'true');
+    if (center) passage.scrollIntoView({ block: 'center' });
+
+    document.getElementById('manuscript-context-prev').disabled = position === 0;
+    document.getElementById('manuscript-context-next').disabled = position === chapter.replies.length - 1;
+    document.getElementById('manuscript-context-position').textContent = `${position + 1} of ${chapter.replies.length}`;
+    const role = document.getElementById('manuscript-edit-role');
+    manuscriptSetOptions(role, manuscriptKnownRoles(context.script).map(name => [name, name]), segment.speaker);
+    role.disabled = context.script.roles.length < 2;
+    document.getElementById('manuscript-save-role').disabled = true;
+    document.getElementById('manuscript-role-status').textContent = role.disabled
+        ? 'Add another role to the manuscript to reassign this passage.'
+        : '';
+}
+
+function manuscriptRenderContext(script, chapterIndex) {
+    const chapter = script.chapters[chapterIndex];
+    const order = manuscriptSpeakerOrder(script.parsed);
+    const scroll = document.getElementById('manuscript-context-scroll');
+    const column = document.createElement('div');
+    column.className = 'mv-column';
+    chapter.blocks.forEach((block, index) => {
+        if (block.type === 'heading') return;
+        const row = manuscriptBlockElement(block, order, { context: true });
+        if (block.segment) row.dataset.block = index;
+        column.appendChild(row);
+    });
+    document.getElementById('manuscript-context-title').textContent = chapter.title || 'Manuscript context';
+    scroll.replaceChildren(column);
+}
+
+function manuscriptOpenContext(row) {
+    const dialog = document.getElementById('manuscript-context');
+    const textarea = manuscriptGetTextarea();
+    const script = manuscriptViewState.renderedScript;
+    if (script?.text !== textarea.value) return;
+    const chapter = Number(row.dataset.chapter);
+    const index = Number(row.dataset.block);
+    manuscriptViewState.context = { script, chapter, index, returnIndex: index };
+    manuscriptRenderContext(script, chapter);
+    dialog.showModal();
+    manuscriptSelectContextPassage(index);
+}
+
+function manuscriptInitContext(container) {
+    const dialog = document.getElementById('manuscript-context');
+    const role = document.getElementById('manuscript-edit-role');
+    const save = document.getElementById('manuscript-save-role');
+    const textarea = manuscriptGetTextarea();
+    const move = step => {
+        const { script, chapter, index } = manuscriptViewState.context;
+        const { replies } = script.chapters[chapter];
+        const next = replies[replies.indexOf(index) + step];
+        if (next !== undefined) manuscriptSelectContextPassage(next);
+    };
+    dialog.querySelector('.modal-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => {
+        const context = manuscriptViewState.context;
+        if (!context || dialog.open) return;
+        manuscriptViewState.context = null;
+        if (manuscriptViewState.view !== 'script') return;
+        const row = container.querySelector(`[data-chapter="${context.chapter}"][data-block="${context.returnIndex}"] .mv-reply`);
+        (row || document.getElementById('manuscript-role-filter')).focus({ preventScroll: true });
+    });
+    document.getElementById('manuscript-context-prev').addEventListener('click', () => move(-1));
+    document.getElementById('manuscript-context-next').addEventListener('click', () => move(1));
+    document.getElementById('manuscript-context-scroll').addEventListener('click', event => {
+        const reply = event.target.closest('.mv-reply');
+        if (reply && window.getSelection()?.isCollapsed !== false) {
+            manuscriptSelectContextPassage(Number(reply.closest('[data-block]').dataset.block), { center: false });
+        }
+    });
+    document.getElementById('manuscript-context-raw').addEventListener('click', () => {
+        const { script, chapter, index } = manuscriptViewState.context;
+        const block = script.chapters[chapter].blocks[index];
+        dialog.close();
+        manuscriptRevealRange(block.start, block.end);
+    });
+    role.addEventListener('change', () => {
+        const { script, chapter, index } = manuscriptViewState.context;
+        save.disabled = role.value === script.chapters[chapter].blocks[index].speaker;
+    });
+    document.getElementById('manuscript-role-form').addEventListener('submit', event => {
+        event.preventDefault();
+        if (save.disabled) return;
+        const { script, chapter, index } = manuscriptViewState.context;
+        if (script.text !== textarea.value || !manuscriptKnownRoles(script).includes(role.value)) return;
+        const speaker = role.value;
+        const { segment } = script.chapters[chapter].blocks[index];
+        const text = manuscriptReplaceRoles(script.text, [segment], speaker);
+        const status = document.getElementById('manuscript-role-status');
+        if (text === null) {
+            status.textContent = 'This passage already contains the closing tag for that role. Edit the tags in Raw tags.';
+            return;
+        }
+
+        const scroll = document.getElementById('manuscript-context-scroll');
+        const scrollTop = scroll.scrollTop;
+        textarea.value = text;
+        if (typeof dropReassignedProjectRoles === 'function') dropReassignedProjectRoles([segment.speaker], text);
+        const updated = manuscriptGetScript(text);
+        manuscriptViewState.context.script = updated;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        manuscriptRender({ keepRolePosition: true });
+        manuscriptRenderContext(updated, chapter);
+        manuscriptSelectContextPassage(index, { center: false });
+        scroll.scrollTop = scrollTop;
+        role.focus({ preventScroll: true });
+        status.textContent = `Role changed to ${speaker}.`;
+    });
 }
 
 /* --------------------------------------------------------------------------
@@ -476,7 +997,7 @@ function manuscriptSyncToggle() {
             button.setAttribute('aria-disabled', empty ? 'true' : 'false');
             button.title = empty
                 ? 'Add some text to read it as a script'
-                : 'Read the manuscript as a script, one paragraph per speaker';
+                : 'Browse chapters, view passages in context and change roles';
         }
     });
 }
@@ -587,6 +1108,11 @@ function manuscriptSetView(view, { persist = false, syncScroll = true } = {}) {
         const rawFocused = document.activeElement === textarea;
         const caret = textarea.selectionStart || 0;
         const ratio = textarea.scrollTop / Math.max(1, textarea.scrollHeight - textarea.clientHeight);
+        if (rawFocused && !manuscriptViewState.role) {
+            const { chapters } = manuscriptGetScript(textarea.value);
+            const index = chapters.findLastIndex(chapter => chapter.blocks[0].start <= caret);
+            manuscriptViewState.chapter = String(Math.max(0, index));
+        }
         manuscriptViewState.view = 'script';
         wrapper.dataset.view = 'script';
         manuscriptRender();
@@ -715,7 +1241,7 @@ function manuscriptRenderProjectStatus() {
         text = 'Not saved';
         state = 'none';
         title = 'Save this manuscript as a project from the project menu in the sidebar.';
-    } else if (manuscriptViewState.dirty) {
+    } else if (manuscriptViewState.dirty || manuscriptViewState.castDirty) {
         text = 'Unsaved changes';
         state = 'dirty';
         title = 'Save the project again to keep your latest changes.';
@@ -744,6 +1270,7 @@ function manuscriptRenderProjectStatus() {
 function manuscriptMarkSaved(savedAt, savedText) {
     const textarea = manuscriptGetTextarea();
     manuscriptViewState.savedAt = savedAt || new Date().toISOString();
+    manuscriptViewState.castDirty = false;
     manuscriptViewState.savedText = typeof savedText === 'string' ? savedText : (textarea ? textarea.value : null);
     manuscriptViewState.dirty = Boolean(textarea) && manuscriptViewState.savedText !== null
         && textarea.value !== manuscriptViewState.savedText;
@@ -761,6 +1288,11 @@ function manuscriptMarkDirtyFromText() {
 }
 
 window.studioProjectStatus = {
+    markCastDirty() {
+        manuscriptViewState.castDirty = true;
+        manuscriptRenderProjectStatus();
+        if (manuscriptViewState.initialized) manuscriptRender();
+    },
     markSaved(savedAt, savedText) {
         manuscriptMarkSaved(savedAt, savedText);
     },
@@ -1018,10 +1550,25 @@ function initManuscriptView() {
         });
     });
 
-    // Script view interactions: gutter → cast, paragraph → Raw tags at that passage.
+    manuscriptInitContext(container);
+    manuscriptInitRoleSelection(container, textarea);
+    manuscriptInitChapterPrep(textarea);
+    document.getElementById('manuscript-role-filter').addEventListener('change', event => {
+        manuscriptViewState.role = event.target.value;
+        manuscriptViewState.chapter = '';
+        manuscriptRender();
+        container.scrollTop = 0;
+    });
+    document.getElementById('manuscript-chapter-filter').addEventListener('change', event => {
+        manuscriptViewState.chapter = event.target.value;
+        manuscriptRender();
+        container.scrollTop = 0;
+    });
+
     container.addEventListener('click', event => {
         const target = event.target instanceof Element ? event.target : null;
         if (!target) return;
+        if (target.closest('.mv-passage-checkbox')) return;
         const speakerButton = target.closest('.mv-speaker[data-speaker]');
         if (speakerButton) {
             manuscriptOpenSpeaker(speakerButton.dataset.speaker);
@@ -1031,12 +1578,23 @@ function initManuscriptView() {
         if (!row) return;
         const selection = window.getSelection ? window.getSelection() : null;
         if (selection && !selection.isCollapsed && container.contains(selection.anchorNode)) return;
+        if (target.closest('.mv-reply')) {
+            manuscriptOpenContext(row);
+            return;
+        }
         manuscriptRevealRange(Number(row.dataset.start) || 0, Number(row.dataset.end) || 0);
     });
 
     textarea.addEventListener('input', event => {
         const empty = !textarea.value.trim();
+        if (manuscriptViewState.renderedScript?.text !== textarea.value) manuscriptViewState.selectedSegments.clear();
+        const context = manuscriptViewState.context;
+        if (context && context.script.text !== textarea.value) {
+            document.getElementById('manuscript-context').close();
+        }
         if (empty) {
+            manuscriptViewState.role = '';
+            manuscriptViewState.chapter = '';
             manuscriptSetView('raw');
         } else if (manuscriptViewState.lastTextEmpty && !event.isTrusted && manuscriptViewState.view === 'raw') {
             // Bulk loads into an empty manuscript (documents, projects) open in their default view;
@@ -1095,6 +1653,7 @@ function initManuscriptView() {
         if (!event.isTrusted || !manuscriptHasActiveProject()) return;
         const target = event.target instanceof Element ? event.target : null;
         if (!target || target.id === 'input-text') return;
+        if (target.closest('.manuscript-script-controls, #manuscript-context, #manuscript-prep-chapters')) return;
         if (target.closest('#generate-tab, #speaker-edit-modal')) {
             manuscriptViewState.dirty = true;
             manuscriptRenderProjectStatus();

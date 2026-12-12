@@ -39,6 +39,13 @@ If the source job was already generated with ACX compliance, the M4B dialog disa
 
 M4B export requires FFmpeg. On Windows, setup places supported tools under the project's `tools` directory when download succeeds. If M4B creation fails, check [GPU, CPU, Model, and Dependency Errors](help:gpu-cpu-errors).
 
+
+## Build an EPUB 3 with narration
+
+For Library items with saved narration fragments, choose **Download ▾ → Text with narration (EPUB 3)** and set the book language, for example `ru` or `en`. The EPUB contains the saved narration text, a chapter table of contents, chapter audio, and Media Overlays tied to the narration fragments.
+
+A reading app with Media Overlays support can highlight the text during playback. You can also read the EPUB as a regular ebook. Keep the saved narration fragments if you plan to export it again.
+
 ## ACX-oriented output
 
 The Generate page's **ACX** switch selects MP3 at 192 kbps and applies the application's loudness/peak processing profile. It is a processing aid, not a publishing guarantee. Listen to the complete output and validate it with the distributor's current requirements and suitable audio-analysis tools before submission.

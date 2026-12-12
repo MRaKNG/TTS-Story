@@ -34,6 +34,17 @@ MODEL_SIGNATURE = None
 def resolve_device(value: str) -> str:
     import torch
     value = (value or "auto").lower()
+    if value == "rocm":
+        if not torch.version.hip or not torch.cuda.is_available():
+            raise RuntimeError("AMD ROCm requires ROCm PyTorch and a visible compatible AMD GPU.")
+        if os.name == "nt":
+            # Use ATen convolution and math SDPA on Windows ROCm.
+            torch.backends.cudnn.enabled = False
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        # PyTorch exposes HIP devices through its torch.cuda API.
+        return "cuda:0"
     if value != "auto":
         return value
     if torch.cuda.is_available():
@@ -73,25 +84,37 @@ def ensure_model(model_id: str) -> Path:
 
 def get_model(request: dict):
     global MODEL, MODEL_SIGNATURE
-    from qwen_tts import Qwen3TTSModel
+    import torch
+
     model_id = request["model_id"]
-    device = resolve_device(request.get("device", "auto"))
+    requested_device = request.get("device", "auto")
+    device = resolve_device(requested_device)
     dtype_name = request.get("dtype", "bfloat16")
-    attention = resolve_attention(request.get("attention", "flash_attention_2"))
+    rocm = requested_device == "rocm"
+    attention = "sdpa" if rocm else resolve_attention(request.get("attention", "flash_attention_2"))
     signature = (model_id, device, dtype_name, attention)
     if MODEL is not None and signature == MODEL_SIGNATURE:
         return MODEL
+    from qwen_tts import Qwen3TTSModel
+
     MODEL = None
     gc.collect()
-    import torch
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    MODEL = Qwen3TTSModel.from_pretrained(
+    model = Qwen3TTSModel.from_pretrained(
         str(ensure_model(model_id)),
         device_map=device,
         dtype=resolve_dtype(dtype_name),
         attn_implementation=attention,
     )
+    if rocm:
+        expected = torch.device(device)
+        speech_tokenizer = model.model.speech_tokenizer.model
+        if model.device != expected or speech_tokenizer.device != expected:
+            raise RuntimeError("VoiceDesign and its speech tokenizer must both load on the AMD GPU.")
+        logging.info("Qwen3 VoiceDesign using AMD ROCm on %s (%s), %s, attention=%s",
+                     torch.cuda.get_device_name(expected), device, dtype_name, attention)
+    MODEL = model
     MODEL_SIGNATURE = signature
     return MODEL
 
@@ -101,36 +124,48 @@ def generate(request: dict) -> dict:
     import torch
     model = get_model(request)
     seed = int(request["seed"])
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
+    items = request.get("items")
+    inputs = items if items is not None else [request]
+    gpu = model.device if model.device.type == "cuda" else None
+    if gpu is not None:
+        torch.cuda.reset_peak_memory_stats(gpu)
     devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
     started = time.perf_counter()
     with torch.random.fork_rng(devices=devices):
         torch.manual_seed(seed)
-        if torch.cuda.is_available():
+        if gpu is not None:
             torch.cuda.manual_seed_all(seed)
         wavs, sample_rate = model.generate_voice_design(
-            text=request["text"],
-            instruct=request.get("instruct", ""),
-            language=request.get("language", "English"),
+            text=[item["text"] for item in inputs],
+            instruct=[item.get("instruct", "") for item in inputs],
+            language=[item.get("language", "Russian") for item in inputs],
             non_streaming_mode=True,
             **(request.get("generation_kwargs") or {}),
         )
-    if not wavs:
-        raise RuntimeError("No audio produced for preview")
-    output = Path(request["output_path"])
-    output.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(output, wavs[0], int(sample_rate))
+    if len(wavs) != len(inputs):
+        raise RuntimeError(f"VoiceDesign returned {len(wavs)} previews for {len(inputs)} inputs")
+    paths = []
+    for item, wav in zip(inputs, wavs):
+        output = Path(item["output_path"])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(output, wav, int(sample_rate))
+        paths.append(str(output))
     result = {
-        "path": str(output),
         "sample_rate": int(sample_rate),
         "elapsed_seconds": time.perf_counter() - started,
     }
-    if torch.cuda.is_available():
+    if items is None:
+        result["path"] = paths[0]
+    else:
+        result["paths"] = paths
+    if gpu is not None:
         result.update({
-            "cuda_allocated_mb": round(torch.cuda.memory_allocated() / 1024**2, 1),
-            "cuda_reserved_mb": round(torch.cuda.memory_reserved() / 1024**2, 1),
-            "cuda_peak_allocated_mb": round(torch.cuda.max_memory_allocated() / 1024**2, 1),
+            "backend": "rocm" if torch.version.hip else "cuda",
+            "gpu_name": torch.cuda.get_device_name(gpu),
+            "cuda_allocated_mb": round(torch.cuda.memory_allocated(gpu) / 1024**2, 1),
+            "cuda_reserved_mb": round(torch.cuda.memory_reserved(gpu) / 1024**2, 1),
+            "cuda_peak_allocated_mb": round(torch.cuda.max_memory_allocated(gpu) / 1024**2, 1),
+            "cuda_peak_reserved_mb": round(torch.cuda.max_memory_reserved(gpu) / 1024**2, 1),
         })
     gc.collect()
     return result
@@ -138,19 +173,43 @@ def generate(request: dict) -> dict:
 
 def main() -> int:
     for line in sys.stdin:
+        request = {}
         try:
             request = json.loads(line)
             result = generate(request)
             response = {"id": request["id"], "success": True, **result}
         except Exception as exc:
             response = {
-                "id": request.get("id") if "request" in locals() else None,
+                "id": request.get("id"),
                 "success": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }
+        if not response["success"] and request.get("items"):
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         print("TTS_STORY_QWEN_RESULT " + json.dumps(response), flush=True)
     return 0
 
 
+def check_rocm() -> None:
+    import torch
+    from qwen_tts import Qwen3TTSModel  # noqa: F401
+
+    device = resolve_device("rocm")
+    sample = torch.eye(8, device=device, dtype=torch.bfloat16)
+    tokens = sample[None, None]
+    attention = torch.nn.functional.scaled_dot_product_attention(tokens, tokens, tokens)
+    conv = torch.nn.functional.conv1d(tokens[0, :, :1], sample.new_ones((1, 1, 1)))
+    if (sample @ sample).sum().item() != 8 or conv.sum().item() != 1 or attention.sum().item() != 8:
+        raise RuntimeError("AMD ROCm operator check failed.")
+    print(f"AMD ROCm: {torch.cuda.get_device_name(device)} (PyTorch {torch.__version__})")
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:] == ["--check-rocm"]:
+        check_rocm()
+    else:
+        raise SystemExit(main())

@@ -916,6 +916,55 @@
     font-weight: 400;
 }
 
+#chunk-review-modal #library-regen-failures {
+    margin-top: 10px;
+    color: var(--st-text-2);
+}
+
+#chunk-review-modal #library-regen-failures summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#chunk-review-modal .library-regen-failure-actions {
+    margin: 8px 0;
+}
+
+#chunk-review-modal .library-regen-failure-list {
+    max-height: 360px;
+    overflow-y: auto;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+#chunk-review-modal .library-regen-failure-list li {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px;
+    border-top: 1px solid var(--st-border);
+}
+
+#chunk-review-modal .library-regen-failure-list p {
+    margin: 4px 0;
+    overflow-wrap: anywhere;
+}
+
+#chunk-review-modal .library-regen-failure-list small {
+    color: var(--st-text-muted);
+}
+
+#chunk-review-modal .library-chunk-download > .ms {
+    font-size: 15px;
+}
+
+#chunk-review-modal .library-chunk-download[hidden],
+#chunk-review-modal [data-regen-retry-all][hidden] {
+    display: none;
+}
+
 /* ---- Bulk speaker block ------------------------------------------------- */
 #chunk-review-modal .bulk-speaker-section {
     display: flex;
@@ -1221,6 +1270,52 @@
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
+}
+
+#chunk-review-modal .library-role-fx,
+#chunk-review-modal .library-role-fx-controls {
+    display: grid;
+    gap: 8px;
+}
+
+#chunk-review-modal .library-role-fx-preset,
+#chunk-review-modal .library-role-fx-field {
+    display: grid;
+    grid-template-columns: minmax(84px, 1fr) minmax(56px, 1fr) 44px;
+    align-items: center;
+    gap: 8px;
+    color: var(--st-text-2);
+    font-size: 12px;
+}
+
+#chunk-review-modal .library-role-fx-presets {
+    grid-column: span 2;
+}
+
+#chunk-review-modal .library-role-fx-field input {
+    min-width: 0;
+    width: 100%;
+}
+
+#chunk-review-modal .library-role-fx-advanced summary {
+    margin: 4px 0 8px;
+    color: var(--st-text-2);
+    cursor: pointer;
+    font-size: 12px;
+}
+
+#chunk-review-modal .library-role-fx .bulk-fx-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+}
+
+#chunk-review-modal .library-role-fx-status {
+    color: var(--st-text-2);
+    font-size: 12px;
+}
+
+#chunk-review-modal .library-role-fx-status:empty {
+    display: none;
 }
 
 #chunk-review-modal .bulk-fx-control,
@@ -1554,7 +1649,7 @@
 }
 
 #chunk-review-modal .library-chunk-play.playing::before {
-    content: 'stop';
+    content: 'pause';
 }
 
 #chunk-review-modal .library-chunk-play:disabled {

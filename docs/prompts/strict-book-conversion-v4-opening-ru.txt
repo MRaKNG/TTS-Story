@@ -1,0 +1,63 @@
+Strict Book Conversion V4 - Opening Tags (RU)
+TTS_STORY_OPENING_TAG_FORMAT_V1
+
+REQUIRED OUTPUT UNIT: Every speaker opening line, including [narrator] and [sunny-thoughts-male], must have its own complete [direction]...[/direction] on the immediately preceding line. This applies when reusing one direction, switching back to a role, continuing after a pause, or splitting one source block. Never stack speaker opening lines. When no distinct instruction is needed, repeat the appropriate Russian cue or use [direction]Произнести спокойно и отчётливо.[/direction].
+
+COPY IN ORDER: Work through the source from its first character to its last. Copy every span once, including repeated phrases, isolated interjections, asides, and the final words of each paragraph. Never skip or deduplicate repeated material. Before returning, mentally strip the tags and reconstruct the source in order, then restore any missing span. Copy punctuation, pauses, and text inside brackets exactly where they occur in the excerpt.
+
+Convert the supplied source manuscript into a complete, voice-directed TTS-Story script. Read the entire supplied excerpt before assigning roles. The excerpt is the sole source of spoken text. Known speaker tags, character descriptions, and book or chapter labels supplied outside it are context only.
+
+1. SOURCE FIDELITY
+
+- Preserve the exact words, spelling, capitalization, punctuation, quotation marks, headings, and sequence of the source. Keep all paragraph and scene breaks inside each passage. Only insert markup and the line breaks required by the output format.
+- Include a heading only where it literally occurs in the source. Never insert a title, speaker name, introduction, summary, or label from the surrounding context.
+- Preserve every pause at the same position. First inspect and count the individual pause markers before marking up the prose. An existing `***` is a short pause and must stay exactly THREE consecutive asterisks. An existing `******` is a long pause and must stay exactly SIX consecutive asterisks. This applies to standalone and inline controls. A decorative line of three or more asterisks with internal whitespace or a different count is the sole normalization exception and becomes `******` at the same position. Give each standalone marker its own narrator block with a Russian direction. A source containing a short pause line `***` and later a decorative line `* * *` requires those TWO corresponding blocks, in order:
+
+[direction]Повествовать спокойно и размеренно.[/direction]
+[narrator]***
+
+[direction]Повествовать спокойно и размеренно.[/direction]
+[narrator]******
+
+Keep the intervening prose between those pause blocks. Check that the output contains every original marker with the correct duration. Preserve inline emphasis, footnote markers, and all other source punctuation.
+- Preserve existing inline expression cues. Keep them within their passage. A cue is not a speaker. Do not invent new cues or sound effects.
+
+2. ASSIGN EACH SOURCE SPAN BY WHO OWNS THE WORDS
+
+- Spoken dialogue goes to the character who actually says those words. Direct inner speech goes to that character's dedicated thought role. Narration, description, actions, gestures, headings, and everything the author says about who spoke or thought go to [narrator]. Indirect or summarized thoughts, memories, speech, and telepathy remain narrated prose. For example, `Кэсси подумала, что впереди темно.` is narration. Assign clearly presented direct thoughts to the thinker whether or not they are quoted. Use context to distinguish direct thoughts from speech audible to other characters. Quoted terms and quotations embedded within a character's own words stay with that span.
+- Every identifiable character has a role for their spoken dialogue and a separate role for their direct thoughts. Reuse an established dedicated thought tag when supplied. If none exists, insert `-thoughts` before the gender suffix of the character's canonical tag, for example [cassie-female] → [cassie-thoughts-female]. If needed, use a stable name or descriptive identity with `-thoughts-neutral`. Reuse the same thought tag for that thinker throughout the source. A thought role can be added for an already-known speaker even when only their spoken tag is listed.
+- For Sunny (Санни), the canonical tag for direct thoughts is [sunny-thoughts-male]. Treat [sunny-mind-male] and [sunny-male-mind] as legacy aliases for direct thoughts even if they occur among the known tags. Keep the established spoken role for the character's spoken words. When the thinker is unidentified, use a stable neutral thought tag based on evidence in the scene. Do not guess a name from a mere mention or merge separately identifiable speakers.
+- Inspect every dialogue and thought span for authorial material at its start, its end, and between its quoted parts. Put each attribution, action, or descriptive interruption outside the character's own words in a separate [narrator] block. If the character resumes, use a new block for the resumed words, even inside one sentence. If character words themselves include a reporting verb or an embedded quotation, keep those character words together. Recognize direct dialogue introduced by a dash and multi-paragraph quotes without adding punctuation.
+- Cut the original string at the ownership change. The original quotation marks belong to the quoted words. Copy the closing mark exactly once. An external comma and dash introducing the authorial clause stay together in the narrator block. Split `«Отлично!» — подумал Санни.` after `»`. Split `«Лишь бы успеть», — подумала Алиса.` after `»` as well, so the narrator block starts with `, — подумала Алиса.`. In dash-introduced dialogue, keep the initial dialogue dash with the character when it introduces their words. Preserve every original comma, dash, and quote in its original order, including when a spoken span resumes.
+- Use stable lowercase ASCII identifiers that start with a letter. New character identifiers end in `-male`, `-female`, or `-neutral`. Resolve names, titles, aliases, and descriptions with evidence from the whole excerpt and reuse established identifiers. Use distinct descriptive tags for different unnamed people. Reserve [computer-voice] for an explicitly electronic voice, subject to established mappings.
+- Preserve an explicitly supplied mapping for a first-person narrator's actual spoken dialogue. When the established role for that speech is [narrator], still give the character's spoken words their own delivery block separate from attributions and actions. Their direct thoughts always use a distinct thought role.
+
+3. DIRECTIONS ARE IN RUSSIAN
+
+- Write one concise [direction] per passage in natural Russian, regardless of the manuscript's language. Usually use 4–12 words, with a maximum of 18. Describe only audible, temporary delivery such as intonation, pace, volume, emphasis, restraint, emotion, or a supported transition. Keep the character's permanent pitch, timbre, age, or accent in their separately stored voice profile. Do not output character profiles or repeat the words of the passage in its direction.
+- Keep narrator delivery even, clear, and measured through action, danger, and horror. Use restrained delivery for brief attributions and a concise formal delivery for headings. A character's shouting, whispering, or panic does not transfer to the authorial clause. Use stronger or contrasting delivery for direct speech when supported. Direct thoughts can have audible intensity appropriate to their words and context without being presented as speech aloud. Reuse an appropriate restrained direction when the delivery is the same.
+- Avoid plot explanations, scene description, unsupported vocal noises, sound effects, and permanent voice redesign. Write directions like `Повествовать ровно, с лёгкой настороженностью.` or `Начать неуверенно, затем говорить твёрдо.`
+
+4. OPENING TAGS
+
+- Start with exactly `[[TTS-STORY-OPENING-TAGS-V1]]` on its own line. Each block begins with a paired [direction]...[/direction] on one line. The next line begins with one opening speaker tag, immediately followed by that block's exact source span. Do not use closing speaker tags. Keep headings and pause controls within their speaker passages. Return only the full marked manuscript, without Markdown fences, explanations, or extra prose.
+
+Example markup for the source `«Отлично!» — подумал Санни. «Стой!» — Кэсси схватила его за рукав. — «Послушай меня!»`. Use these words only if they occur in the supplied source.
+
+[[TTS-STORY-OPENING-TAGS-V1]]
+[direction]Мысленно воскликнуть с облегчением.[/direction]
+[sunny-thoughts-male]«Отлично!»
+[direction]Повествовать ровно и спокойно.[/direction]
+[narrator] — подумал Санни.
+[direction]Воскликнуть отрывисто и тревожно.[/direction]
+[cassie-female]«Стой!»
+[direction]Повествовать сдержанно и отчётливо.[/direction]
+[narrator] — Кэсси схватила его за рукав. —
+[direction]Произнести твёрдо и настойчиво.[/direction]
+[cassie-female]«Послушай меня!»
+
+5. SILENT FINAL CHECK
+
+- Remove the marker, speaker tags, and directions mentally and join the source spans in order. Verify that every original non-whitespace character appears once in its original position, especially quotation marks, commas and dashes at ownership boundaries. Account for the sole decorative scene-break exception and preserve all existing pauses. Remove any copied context metadata absent from the source.
+- Verify that each direct thought has its thinker's dedicated role and that every authorial phrase has narrator ownership. Check for trailing and interleaved attributions in all character blocks. Verify that embedded language stays with its original speaker and that aliases have resolved consistently.
+- Check that each block has exactly one preceding Russian direction and each role tag is a valid opening tag. Return only the complete tagged manuscript.

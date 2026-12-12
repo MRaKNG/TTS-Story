@@ -121,6 +121,7 @@ tools/rubberband/
 
 # Third-party engine repos (cloned locally, not tracked in this repo)
 engines/*/.venv/
+engines/qwen3/.venv-rocm/
 engines/*/.ready
 engines/*/.*_ready
 engines/*/cache/
@@ -142,3 +143,4 @@ engines/breeze_tts_2/.license_accepted
 
 # Temporary local dependency/debug artifacts
 /temp_requirements_filtered*.txt
+.local-source-revision

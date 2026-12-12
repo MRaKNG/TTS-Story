@@ -463,13 +463,15 @@ const HELP_TOPICS = {
     }
 };
 
-const VOICE_DESIGN_STANDARD_PREVIEW_TEXT = 'With this line of text, you will always know exactly where I stand, and what I sound like. Whether you like it or not, though, it may not be what you think. Listen carefully as my tone moves from quiet reflection toward clear and confident resolve.';
+const VOICE_DESIGN_STANDARD_PREVIEW_TEXT = 'Рано утром город затих, и даже фонари за окном погасли один за другим. Я прислушался: откуда доносится этот странный звук? Подожди, кажется, кто-то идёт по лестнице. Как хорошо, что ты вернулся! Теперь мы можем спокойно поговорить и решить, что делать дальше, пока улицы ещё пусты.';
+const VOICE_DESIGN_ENGLISH_PREVIEW_TEXT = 'With this line of text, you will always know exactly where I stand, and what I sound like. Whether you like it or not, though, it may not be what you think. Listen carefully as my tone moves from quiet reflection toward clear and confident resolve.';
 
-function buildCharacterPreviewText(_speaker, _profile = {}) {
+function buildCharacterPreviewText(engine = 'qwen3') {
+    if (engine === 'breeze') return VOICE_DESIGN_ENGLISH_PREVIEW_TEXT;
     return VOICE_DESIGN_STANDARD_PREVIEW_TEXT;
 }
 
-function buildSpeakerVoiceDesignPayload(speaker, displayName) {
+function buildSpeakerVoiceDesignPayload(speaker, displayName, engine) {
     const { profile } = findSpeakerProfile(speaker);
     const voiceType = profile?.voice?.trim() || '';
     const voiceGenderText = `${profile?.voice_design_prompt || ''} ${voiceType}`.toLowerCase();
@@ -488,11 +490,11 @@ function buildSpeakerVoiceDesignPayload(speaker, displayName) {
         speaker,
         gender,
         required_gender: true,
-        language: 'English',
+        language: engine === 'breeze' ? 'English' : 'Russian',
         description: voiceType,
         voice_type: voiceType,
         voice_design_prompt: profile?.voice_design_prompt?.trim() || '',
-        text: buildCharacterPreviewText(speaker, profile || {})
+        text: buildCharacterPreviewText(engine)
     };
 }
 
@@ -505,12 +507,66 @@ function createVoiceDesignCandidateSeed() {
     return Math.floor(Math.random() * 0x7fffffff);
 }
 
-async function generateAndSaveVoiceCandidates(speaker, displayName, statusEl, engineOverride = null) {
-    const payload = buildSpeakerVoiceDesignPayload(speaker, displayName);
+function createQwenBatchPreview(speakerCount, onRound) {
+    const engine = getVoiceDesignEngineConfig('qwen3');
+    let remaining = speakerCount;
+    let pending = [];
+    let round = 0;
+
+    async function flush() {
+        // Each live speaker contributes one candidate per round, after its previous save.
+        if (!pending.length || pending.length < remaining) return;
+        const group = pending;
+        pending = [];
+        let taskId;
+        try {
+            onRound(++round);
+            const response = await fetch(engine.previewUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({items: group.map(item => item.payload)})
+            });
+            const queued = await parseVoiceDesignApiResponse(response, 'enqueue Qwen3 voice batch');
+            if (!response.ok || !queued.success) throw new Error(queued.error || 'Failed to enqueue voice batch');
+            taskId = queued.job_id;
+            const result = await pollVoiceDesignTask(taskId, engine.taskUrl);
+            if (result.items?.length !== group.length) {
+                const error = new Error('The running backend did not return a Qwen3 voice batch. Restart TTS-Story and resume.');
+                error.code = 'VOICE_DESIGN_BACKEND_RESTART_REQUIRED';
+                throw error;
+            }
+            group.forEach(({resolve, reject}, index) => {
+                const item = result.items[index];
+                if (item.error) reject(new Error(item.error));
+                else resolve(item);
+            });
+        } catch (error) {
+            group.forEach(item => item.reject(error));
+        } finally {
+            if (taskId) await fetch(engine.taskUrl(taskId), {method: 'DELETE'}).catch(() => {});
+        }
+    }
+
+    return {
+        enqueue(payload) {
+            return new Promise((resolve, reject) => {
+                pending.push({payload, resolve, reject});
+                void flush();
+            });
+        },
+        finishSpeaker() {
+            remaining -= 1;
+            void flush();
+        }
+    };
+}
+
+async function generateAndSaveVoiceCandidates(speaker, displayName, statusEl, engineOverride = null, batchPreview = null) {
     const { profile } = findSpeakerProfile(speaker);
     const designEngine = normalizeVoiceDesignEngine(engineOverride || profile?.voice_design_engine);
     if (designEngine === 'gemini') throw new Error('Open the speaker in the Cast list and use Generate voice to audition and select hosted Gemini voices. Local sample batch creation does not support hosted IDs.');
-    await requireVoiceDesignBackend(designEngine);
+    const payload = buildSpeakerVoiceDesignPayload(speaker, displayName, designEngine);
+    if (!batchPreview) await requireVoiceDesignBackend(designEngine);
     const engineConfig = getVoiceDesignEngineConfig(designEngine);
     const requestedCount = Number.parseInt(profile?.voice_candidate_count, 10);
     const count = Math.max(1, Math.min(Number.isFinite(requestedCount) ? requestedCount : 1, 10));
@@ -529,13 +585,20 @@ async function generateAndSaveVoiceCandidates(speaker, displayName, statusEl, en
             candidateSeeds.add(candidateSeed);
             const candidatePayload = { ...payload, seed: candidateSeed };
             if (statusEl) statusEl.textContent = `Generating ${engineConfig.label} candidate ${label} of ${count} for ${displayName || speaker}...`;
-            const previewResponse = await fetch(previewUrl, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(candidatePayload)
-            });
-            const previewData = await parseVoiceDesignApiResponse(previewResponse, `enqueue ${engineConfig.label} voice generation`);
-            if (!previewResponse.ok || !previewData.success) throw new Error(previewData.error || 'Failed to enqueue preview');
-            taskIds.add(previewData.job_id);
-            const result = await pollVoiceDesignTask(previewData.job_id, pollUrl, `Generating ${engineConfig.label} candidate ${label} of ${count}...`);
+            let result;
+            let previewTaskId;
+            if (batchPreview) {
+                result = await batchPreview.enqueue(candidatePayload);
+            } else {
+                const response = await fetch(previewUrl, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(candidatePayload)
+                });
+                const queued = await parseVoiceDesignApiResponse(response, `enqueue ${engineConfig.label} voice generation`);
+                if (!response.ok || !queued.success) throw new Error(queued.error || 'Failed to enqueue preview');
+                previewTaskId = queued.job_id;
+                taskIds.add(previewTaskId);
+                result = await pollVoiceDesignTask(previewTaskId, pollUrl, `Generating ${engineConfig.label} candidate ${label} of ${count}...`);
+            }
             if (!result.audio_base64) throw new Error(`Candidate ${label} did not return audio.`);
             const candidateName = count > 1 ? `${displayName || speaker} - Candidate ${label}` : (displayName || speaker);
             const saveResponse = await fetch(saveUrl, {
@@ -549,7 +612,7 @@ async function generateAndSaveVoiceCandidates(speaker, displayName, statusEl, en
                     instruction: result.instruction || payload.voice_design_prompt || payload.voice_type,
                     candidate_group_id: groupId,
                     candidate_label: label,
-                    source_task_id: result.task_id || previewData.job_id,
+                    source_task_id: result.task_id || previewTaskId,
                     approval_status: count > 1 ? 'pending' : 'approved'
                 })
             });
@@ -560,10 +623,10 @@ async function generateAndSaveVoiceCandidates(speaker, displayName, statusEl, en
             const candidate = { ...result, ...saved, label, candidate_group_id: groupId };
             delete candidate.audio_base64;
             candidates.push(candidate);
-            await Promise.allSettled([previewData.job_id, saveData.job_id].map(id =>
+            await Promise.allSettled([previewTaskId, saveData.job_id].filter(Boolean).map(id =>
                 fetch(engineConfig.taskUrl(id), { method: 'DELETE' })
             ));
-            taskIds.delete(previewData.job_id);
+            taskIds.delete(previewTaskId);
             taskIds.delete(saveData.job_id);
         }
     } catch (error) {
@@ -606,7 +669,7 @@ async function generateSpeakerVoicePromptBatch(speaker, displayName, statusEl, d
     // show as a failure, not as an apparently successful set of old candidates.
     delete speakerVoiceDesignCandidates[speakerKey];
     try {
-        const candidates = await generateAndSaveVoiceCandidates(speaker, displayName, statusEl, designEngine);
+        const candidates = await generateAndSaveVoiceCandidates(speaker, displayName, statusEl, designEngine, options.batchPreview);
         if (candidates.length > 1) {
             speakerVoiceDesignCandidates[speakerKey] = candidates;
             if (statusEl) statusEl.textContent = `Created ${candidates.length} candidates for ${displayName || speaker}; open the speaker in the Cast list to select one.`;
@@ -808,6 +871,9 @@ async function runBatchVoiceGeneration(prefix, statusEl, progressEls = {}, compl
     let reusedCount = resume ? Math.max(0, Number(bulkVoiceGenerationState.reused_count || 0)) : 0;
     let skippedCount = resume ? Math.max(0, Number(bulkVoiceGenerationState.skipped_count || 0)) : 0;
     let assignedCount = resume ? Math.max(0, Number(bulkVoiceGenerationState.assigned_count || 0)) : 0;
+    const designEngine = normalizeVoiceDesignEngine(options.designEngine || bulkVoiceGenerationState?.design_engine);
+    const requestedBatchSize = Number(options.batchSize ?? (resume ? bulkVoiceGenerationState.batch_size : 1));
+    const batchSize = designEngine === 'qwen3' && [2, 4].includes(requestedBatchSize) ? requestedBatchSize : 1;
     bulkVoiceGenerationState = {
         version: 2,
         status: 'running',
@@ -822,7 +888,8 @@ async function runBatchVoiceGeneration(prefix, statusEl, progressEls = {}, compl
         failures,
         prefix,
         candidate_count: Math.max(1, Math.min(Number.parseInt(document.getElementById('speaker-batch-candidate-count')?.value, 10) || 1, 10)),
-        design_engine: normalizeVoiceDesignEngine(options.designEngine || bulkVoiceGenerationState?.design_engine),
+        design_engine: designEngine,
+        batch_size: batchSize,
         gemini_model: resume ? bulkVoiceGenerationState.gemini_model : (document.getElementById('speaker-batch-gemini-model')?.value || 'gemini_tts'),
         started_at: resume ? bulkVoiceGenerationState.started_at : new Date().toISOString(),
         updated_at: new Date().toISOString()
@@ -835,32 +902,58 @@ async function runBatchVoiceGeneration(prefix, statusEl, progressEls = {}, compl
         const error = await pendingCheckpoint;
         if (error) throw error;
     };
-    for (let index = startIndex; index < speakers.length; index += 1) {
-        const speaker = speakers[index];
-        const displayName = buildBatchVoiceName(prefix, speaker);
-        if (statusEl) {
-            statusEl.textContent = `Processing ${index + 1} of ${speakers.length}: ${displayName}`;
-        }
+    for (let index = startIndex; index < speakers.length; index += batchSize) {
+        const group = speakers.slice(index, index + batchSize);
+        const endIndex = index + group.length;
+        const range = group.length > 1 ? `${index + 1}–${endIndex}` : String(index + 1);
+        const groupStatus = `Processing ${range} of ${speakers.length}: ${group.join(', ')}`;
+        if (statusEl) statusEl.textContent = groupStatus;
         if (label) {
             label.textContent = `${index} / ${speakers.length} complete`;
         }
         if (fill) {
             fill.style.width = `${Math.round((index / speakers.length) * 100)}%`;
         }
-        const result = shouldSkipReadySpeaker(speaker, bulkVoiceGenerationState.include_ready)
-            ? {success: true, skipped: true}
-            : await generateSpeakerVoicePromptBatch(speaker, displayName, statusEl, bulkVoiceGenerationState.design_engine, {
-                includeReady: bulkVoiceGenerationState.include_ready, candidateCount: bulkVoiceGenerationState.candidate_count
-            });
-        if (result.skipped) skippedCount += 1;
-        else if (result.success) {
-            successCount += 1;
-            if (result.reused) reusedCount += 1;
-            if (result.assigned) assignedCount += 1;
-        } else {
-            failures.push({ speaker, error: result.error });
+        const batchPreview = group.length > 1 ? createQwenBatchPreview(group.length, round => {
+            if (statusEl && !options.shouldPause?.()) {
+                statusEl.textContent = `${groupStatus} · Candidate ${round} of ${bulkVoiceGenerationState.candidate_count}`;
+            }
+        }) : null;
+        const groupResults = await Promise.allSettled(group.map(async speaker => {
+            try {
+                if (shouldSkipReadySpeaker(speaker, bulkVoiceGenerationState.include_ready)) {
+                    return {success: true, skipped: true};
+                }
+                return await generateSpeakerVoicePromptBatch(
+                    speaker, buildBatchVoiceName(prefix, speaker), batchPreview ? null : statusEl, designEngine, {
+                        includeReady: bulkVoiceGenerationState.include_ready,
+                        candidateCount: bulkVoiceGenerationState.candidate_count,
+                        ...(batchPreview && {batchPreview})
+                    }
+                );
+            } finally {
+                batchPreview?.finishSpeaker();
+            }
+        }));
+        let allSkipped = true;
+        for (const [offset, outcome] of groupResults.entries()) {
+            if (outcome.status === 'rejected') throw outcome.reason;
+            const speaker = group[offset];
+            const result = outcome.value;
+            if (result.skipped) {
+                skippedCount += 1;
+                continue;
+            }
+            allSkipped = false;
+            if (result.success) {
+                successCount += 1;
+                if (result.reused) reusedCount += 1;
+                if (result.assigned) assignedCount += 1;
+            } else {
+                failures.push({ speaker, error: result.error });
+            }
         }
-        bulkVoiceGenerationState.next_index = index + 1;
+        bulkVoiceGenerationState.next_index = endIndex;
         bulkVoiceGenerationState.success_count = successCount;
         bulkVoiceGenerationState.reused_count = reusedCount;
         bulkVoiceGenerationState.skipped_count = skippedCount;
@@ -872,25 +965,25 @@ async function runBatchVoiceGeneration(prefix, statusEl, progressEls = {}, compl
         }
         // Ready speakers need no per-speaker save or catalog refresh. The final
         // checkpoint (or a requested pause) records their skipped counts.
-        if (result.skipped && bulkVoiceGenerationState.status !== 'paused') continue;
+        if (allSkipped && bulkVoiceGenerationState.status !== 'paused') continue;
         if (bulkVoiceGenerationState.design_engine === 'gemini') {
-            if (statusEl) statusEl.textContent = `Saving casting progress after ${speaker}…`;
+            if (statusEl) statusEl.textContent = `Saving casting progress after ${group[0]}…`;
             await flushCheckpoint();
             pendingCheckpoint = persistBulkVoiceGenerationState().then(() => null, error => error);
             if (bulkVoiceGenerationState.status === 'paused') await flushCheckpoint();
         } else await persistBulkVoiceGenerationState();
         if (label) {
-            label.textContent = `${index + 1} / ${speakers.length} complete`;
+            label.textContent = `${endIndex} / ${speakers.length} complete`;
         }
         if (fill) {
-            fill.style.width = `${Math.round(((index + 1) / speakers.length) * 100)}%`;
+            fill.style.width = `${Math.round((endIndex / speakers.length) * 100)}%`;
         }
         if (bulkVoiceGenerationState.status === 'paused') {
             if (successCount > 0) {
                 if (bulkVoiceGenerationState.design_engine === 'gemini') await window.loadGeminiTtsCatalog(true);
                 else { await refreshChatterboxVoices(); populateReferenceSelects(); }
             }
-            if (statusEl) statusEl.textContent = `Paused after ${index + 1} of ${speakers.length}. Reopen this window to resume.`;
+            if (statusEl) statusEl.textContent = `Paused after ${endIndex} of ${speakers.length}. Reopen this window to resume.`;
             return { paused: true, successCount, failures };
         }
     }
@@ -1284,9 +1377,12 @@ async function fetchSpeakerProfiles(options = {}) {
         return;
     }
     const includeReady = options.includeReady === true;
-    const targets = getPreparationSpeakers(currentStats.speakers, includeReady);
+    const targets = getPreparationSpeakers(currentStats.speakers, includeReady)
+        .filter(speaker => !options.keepImported || !projectRoleTags.has(castRoleTag(speaker))
+            || !Object.hasOwn(speakerProfiles, normalizeSpeakerKey(speaker)));
     if (!targets.length) {
-        showNotification('All speakers are marked ready. No profiles were changed.', 'info');
+        showNotification(options.keepImported ? 'Saved speaker profiles were kept.'
+            : 'All speakers are marked ready. No profiles were changed.', 'info');
         return;
     }
     const projectAtRequest = activeProjectId;
@@ -1539,6 +1635,7 @@ function populateQwen3Controls() {
     const engineName = getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro';
     if (isQwenEngine(engineName)) {
         populateVoiceSelects();
+        getAssignmentRows().forEach(row => restoreProjectRoleControls(row, engineName));
     }
 }
 
@@ -1549,7 +1646,7 @@ let voiceDropdownFilters = {
 };
 
 function preloadGenerationControls() {
-    fetch('/api/settings')
+    return fetch('/api/settings')
         .then(resp => resp.json())
         .then(data => {
             if (!data?.success || !data.settings) return;
@@ -1992,6 +2089,28 @@ function isQwenCloneEngine(engineName) {
 }
 
 function updateEngineUI(engineName) {
+    if (engineName !== assignmentEngine) rememberProjectRoleVoices(assignmentEngine);
+    if (engineName === 'fish_audio' && assignmentEngine && assignmentEngine !== 'fish_audio') {
+        fishPreviousCasts.set(assignmentEngine, {
+            voices: collectPerSpeakerControlValues('.voice-select'),
+            localVoices: collectPerSpeakerControlValues('.localai-voice-input'),
+            localLanguages: collectPerSpeakerControlValues('.localai-language-input'),
+            defaultVoice: document.getElementById('default-voice-select')?.value || '',
+        });
+    }
+    const leavingFish = assignmentEngine === 'fish_audio' && engineName !== 'fish_audio';
+    assignmentEngine = engineName;
+    if (leavingFish && isLocalAITtsEngine(engineName)) {
+        const previous = fishPreviousCasts.get(engineName);
+        if (previous) getAssignmentRows().forEach(row => {
+            const voice = row.querySelector('.localai-voice-input');
+            const language = row.querySelector('.localai-language-input');
+            const speaker = row.dataset.speaker;
+            if (voice) voice.value = previous.localVoices?.[speaker] || '';
+            if (language) language.value = previous.localLanguages?.[speaker] || '';
+        });
+    }
+    const fishAudio = engineName === 'fish_audio';
     if (window.isGeminiTtsEngine?.(engineName)) window.loadGeminiTtsCatalog?.();
     updateJobEngineOptionVisibility(engineName);
     const kokoroCard = document.getElementById('kokoro-default-voice-card');
@@ -2014,10 +2133,10 @@ function updateEngineUI(engineName) {
     const isLocalAITts = isLocalAITtsEngine(engineName);
     const isCloneStyle = isQwenClone || isOmniClone;
     if (kokoroCard) {
-        kokoroCard.style.display = isPrompt || isQwen || isCloneStyle ? 'none' : 'block';
+        kokoroCard.style.display = isPrompt || isQwen || isCloneStyle || fishAudio ? 'none' : 'block';
     }
     if (turboCard) {
-        turboCard.style.display = (isPrompt || isCloneStyle) ? 'block' : 'none';
+        turboCard.style.display = (isPrompt || isCloneStyle || fishAudio) ? 'block' : 'none';
     }
     if (qwenCard) {
         qwenCard.style.display = isQwen ? 'block' : 'none';
@@ -2031,7 +2150,7 @@ function updateEngineUI(engineName) {
         if (omniTags) omniTags.style.display = isOmniVoice ? '' : 'none';
     }
     updateAssignmentModes(engineName);
-    if (isPrompt || isCloneStyle || isIndexTTS) {
+    if (isPrompt || isCloneStyle || isIndexTTS || fishAudio) {
         fetchReferencePrompts();
     }
     if (isQwen) {
@@ -2055,6 +2174,7 @@ function updateEngineUI(engineName) {
     if (engineName === 'breeze_api') window.loadBreezeApiCatalog?.();
     // Repopulate voice selects when engine changes
     populateVoiceSelects();
+    getAssignmentRows().forEach(row => restoreProjectRoleControls(row, engineName));
 }
 
 function getAssignmentRows() {
@@ -2063,7 +2183,28 @@ function getAssignmentRows() {
     ));
 }
 
+function fishVoiceSource(speaker, row) {
+    const saved = fishVoicePreferences.get(speaker);
+    if (saved?.source === 'id' || saved?.source === 'sample') return saved.source;
+    return row?.querySelector('.reference-select')?.value || turboSelectionState[speaker]
+        || getGlobalReferenceSelection() ? 'sample' : 'id';
+}
+
+function updateFishVoiceControls(row, active) {
+    const control = row.querySelector('[data-role="fish-voice-control"]');
+    if (!control) return;
+    control.hidden = !active;
+    control.style.display = active ? 'flex' : 'none';
+    if (!active) return;
+    const speaker = row.dataset.speaker;
+    const source = fishVoiceSource(speaker, row);
+    control.querySelector('.fish-voice-source').value = source;
+    control.querySelector('.fish-voice-id').value = fishVoicePreferences.get(speaker)?.id || '';
+    control.querySelector('[data-role="fish-voice-id-field"]').hidden = source !== 'id';
+}
+
 function updateAssignmentModes(engineName, rows = getAssignmentRows()) {
+    const fishAudio = engineName === 'fish_audio';
     const usesReferenceSamples = isPromptEngine(engineName);
     const isQwen = isQwenEngine(engineName);
     const isQwenClone = isQwenCloneEngine(engineName);
@@ -2075,6 +2216,7 @@ function updateAssignmentModes(engineName, rows = getAssignmentRows()) {
     const isOpenAITts = isOpenAITtsEngine(engineName);
     const isLocalAITts = isLocalAITtsEngine(engineName);
     rows.forEach(row => {
+        updateFishVoiceControls(row, fishAudio);
         const kokoroControl = row.querySelector('[data-role="kokoro-control"]');
         const turboControl = row.querySelector('[data-role="turbo-control"]');
         const qwenControl = row.querySelector('[data-role="qwen3-control"]');
@@ -2082,7 +2224,7 @@ function updateAssignmentModes(engineName, rows = getAssignmentRows()) {
         const localAIControl = row.querySelector('[data-role="localai-control"]');
         const kokoroPanel = row.querySelector('[data-role="kokoro-panel"]');
         if (kokoroControl) {
-            const showCatalogControl = isLocalAITts || engineName === 'breeze_api' || !(usesReferenceSamples || isCloneStyle);
+            const showCatalogControl = isLocalAITts || engineName === 'breeze_api' || !(usesReferenceSamples || isCloneStyle || fishAudio);
             kokoroControl.hidden = !showCatalogControl;
             kokoroControl.style.setProperty('display', showCatalogControl ? 'flex' : 'none', 'important');
             const label = kokoroControl.querySelector('label');
@@ -2097,7 +2239,7 @@ function updateAssignmentModes(engineName, rows = getAssignmentRows()) {
             }
         }
         if (turboControl) {
-            const showReferenceControl = usesReferenceSamples || isCloneStyle;
+            const showReferenceControl = usesReferenceSamples || isCloneStyle || (fishAudio && fishVoiceSource(row.dataset.speaker, row) === 'sample');
             turboControl.hidden = !showReferenceControl;
             turboControl.style.setProperty('display', showReferenceControl ? 'flex' : 'none', 'important');
         }
@@ -2266,7 +2408,7 @@ function populateReferenceDropdown(selectEl, placeholderText = 'Use preset voice
             option.style.color = 'var(--st-red)';
             option.textContent = `${entry?.name || promptPath}${metaLabel}${durationLabel} (too short)`;
         }
-        if (['audio8_tts', 'breeze_tts_2'].includes((currentEngine || '').toLowerCase()) && !entry?.transcript) {
+        if (['audio8_tts', 'breeze_tts_2', 'fish_audio'].includes((currentEngine || '').toLowerCase()) && !entry?.transcript) {
             option.disabled = true;
             option.style.color = 'var(--st-red)';
             option.textContent = `${entry?.name || promptPath}${metaLabel}${durationLabel} (transcript required)`;
@@ -2372,6 +2514,7 @@ function populateReferenceSelects() {
             }
     });
     getAssignmentRows().forEach(row => updateInlineSampleButtonState(row));
+    if (getSelectedJobEngine() === 'fish_audio') updateAssignmentModes('fish_audio');
 }
 
 function syncSpeakerReferenceAssignment(speaker, promptValue = '') {
@@ -2380,6 +2523,9 @@ function syncSpeakerReferenceAssignment(speaker, promptValue = '') {
         || findSpeakerProfile(speaker).profile?.selected_voice_path || '').trim();
     if (selectedValue) turboSelectionState[speaker] = selectedValue;
     const engineName = getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro';
+    if (promptValue && engineName === 'fish_audio') {
+        fishVoicePreferences.set(speaker, {...fishVoicePreferences.get(speaker), source: 'sample'});
+    }
     updateAssignmentModes(engineName, getAssignmentRows().filter(row => row.dataset.speaker === speaker));
     let matched = false;
     document.querySelectorAll(
@@ -2434,6 +2580,7 @@ function handleReferenceSelectChange(event) {
         promptInput.value = selected;
     }
     refreshGlobalChatterboxPreviewButton();
+    if (getSelectedJobEngine() === 'fish_audio') updateAssignmentModes('fish_audio');
 }
 
 async function fetchReferencePrompts() {
@@ -2623,6 +2770,7 @@ let analyzeDebounceTimer = null;
 let lastAnalyzedText = '';
 let analyzeInFlight = false;
 let analyzeRerunRequested = false;
+let analyzeRequestId = 0;
 let sectionReviewInFlight = false;
 let sectionReviewData = null;
 let sectionReviewLastFetchedText = null;
@@ -2630,9 +2778,14 @@ let sectionReviewLastFetchedHeadingKey = null;
 let sectionEditTarget = null;
 let inlineSampleHandlersReady = false;
 const turboSelectionState = {};
+const fishVoicePreferences = new Map();
+let assignmentEngine = '';
+const fishPreviousCasts = new Map();
 const TTS_STORY_VOICE_REFERENCE_PREFIX = 'tts-story://voice-prompts/';
 const speakerReadyState = {};
 const speakerProfiles = {};
+const projectRoleTags = new Set();
+const projectRoleVoices = new Map();
 const speakerVoiceDesignCandidates = {};
 let activeSpeakerModal = null;
 let activeSpeakerRow = null;
@@ -3090,8 +3243,9 @@ async function handleFxPreview(speaker, container) {
     const usesPromptEngine = isPromptEngine(engineName);
     const samplePrompt = usesPromptEngine ? resolveVoiceSampleSelection(speaker) : '';
     const usesSamplePreview = usesPromptEngine && !!samplePrompt;
-    const voiceName = usesSamplePreview ? '' : resolveVoiceSelection(speaker);
-    if (!voiceName && !samplePrompt) {
+    const fish = engineName === 'fish_audio' ? fishVoiceAssignment(speaker) : null;
+    const voiceName = fish ? (fish.voice || '') : (usesSamplePreview ? '' : resolveVoiceSelection(speaker));
+    if (!fish && !voiceName && !samplePrompt) {
         if (statusEl) {
             statusEl.textContent = usesPromptEngine
                 ? 'Select a voice sample first.'
@@ -3120,6 +3274,10 @@ async function handleFxPreview(speaker, container) {
         lang_code: langCode,
         text: sampleText,
     };
+    if (fish) {
+        payload.audio_prompt_path = fish.audio_prompt_path;
+        payload.extra = fish.extra;
+    }
     const fxPayload = getFxPayload(speaker);
     if (fxPayload) {
         payload.fx = fxPayload;
@@ -3231,7 +3389,7 @@ function refreshChapterHint() {
         return;
     }
 
-    const { detected, count, kind, book_count: bookCount = 0, section_count: sectionCount = 0 } = currentStats.section_detection;
+    const { detected, count, kind, automatic, book_count: bookCount = 0, section_count: sectionCount = 0 } = currentStats.section_detection;
     const label = kind === 'book' ? 'book' : 'section';
     const summary = kind === 'book'
         ? `${bookCount || count} book${(bookCount || count) === 1 ? '' : 's'} · ${sectionCount} section${sectionCount === 1 ? '' : 's'}`
@@ -3244,7 +3402,9 @@ function refreshChapterHint() {
     }
 
     if (chapterCheckbox.checked) {
-        chapterHint.textContent = `Splitting enabled: ${summary} will become individual audio files.`;
+        chapterHint.textContent = automatic
+            ? `No headings found. The text will be split into ${count} parts for listening as they finish.`
+            : `Splitting enabled: ${summary} will become individual audio files.`;
     } else {
         chapterHint.textContent = `Detected ${summary}. Turn on "Separate file per chapter" to create separate audio files.`;
     }
@@ -3423,7 +3583,7 @@ function renderSectionReview(data) {
         ? `${data.book_count || 0} book${data.book_count === 1 ? '' : 's'} · ${data.section_count || 0} section${data.section_count === 1 ? '' : 's'}`
         : `${data.section_count || 0} section${data.section_count === 1 ? '' : 's'}`;
 
-    const summaryHtml = `<div class="section-review-summary">Detected: <strong>${escapeHtml(summary)}</strong></div>`;
+    const summaryHtml = `<div class="section-review-summary">${data.automatic ? 'Automatic split' : 'Detected'}: <strong>${escapeHtml(summary)}</strong></div>`;
 
     if (data.kind === 'book') {
         const bookBlocks = (data.books || []).map((book, bookIdx) => {
@@ -3460,7 +3620,7 @@ function renderSectionReview(data) {
             <div class="section-review-card" data-section-id="${sectionId}" data-section-kind="section" data-section-index="${sectionIdx}" data-heading-start="${section.heading_start ?? ''}" data-heading-end="${section.heading_end ?? ''}" data-heading="${escapeHtml(section.heading || '')}" data-title="${escapeHtml(title)}">
                 <div class="section-review-title">${escapeHtml(title)}</div>
                 <div class="section-review-preview">${escapeHtml(section.preview || '')}</div>
-                <button class="btn btn-secondary section-review-edit" type="button" data-section-id="${sectionId}">Edit heading</button>
+                ${section.heading ? `<button class="btn btn-secondary section-review-edit" type="button" data-section-id="${sectionId}">Edit heading</button>` : ''}
             </div>
         `;
     }).join('');
@@ -3480,9 +3640,9 @@ function getSelectedGeminiPromptOverride() {
 let _geminiPrepPauseRequested = false;
 let _geminiPrepAbortRequested = false;
 
-function _geminiPrepHash(text) {
+function _geminiPrepHash(text, limit = 2000) {
     let h = 0;
-    for (let i = 0; i < Math.min(text.length, 2000); i++) {
+    for (let i = 0; i < Math.min(text.length, limit); i++) {
         h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
     }
     return (h >>> 0).toString(36) + '_' + text.length;
@@ -3490,7 +3650,7 @@ function _geminiPrepHash(text) {
 
 async function _savePrepProgress(textHash, sections, outputs, knownSpeakers, activeProfile = '') {
     try {
-        await fetch('/api/prep-progress/save', {
+        const response = await fetch('/api/prep-progress/save', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -3502,7 +3662,8 @@ async function _savePrepProgress(textHash, sections, outputs, knownSpeakers, act
                 timestamp: Date.now()
             })
         });
-    } catch (e) { /* network error — ignore, progress already in memory */ }
+        return response.ok;
+    } catch (e) { return false; }
 }
 
 async function _loadPrepProgress(textHash) {
@@ -3520,7 +3681,7 @@ async function _clearPrepProgress(textHash) {
     } catch (e) {}
 }
 
-function _showPrepResumePanel(completedCount, totalCount, onResume, onRestart, onAbort) {
+function _showPrepResumePanel(completedCount, totalCount, onResume, onRestart, onAbort, message = null, diagnostic = null) {
     const panel = document.getElementById('gemini-resume-panel');
     const label = document.getElementById('gemini-resume-label');
     const resumeBtn = document.getElementById('gemini-resume-btn');
@@ -3528,7 +3689,33 @@ function _showPrepResumePanel(completedCount, totalCount, onResume, onRestart, o
     const abortBtn = document.getElementById('gemini-abort-panel-btn');
     if (!panel) return;
     const remaining = totalCount - completedCount;
-    if (label) label.textContent = `Prep paused: ${completedCount} of ${totalCount} sections done, ${remaining} remaining. Resume continues from section ${completedCount + 1}.`;
+    if (label) label.textContent = message || (remaining > 0
+        ? `Prep paused: ${completedCount} of ${totalCount} sections done, ${remaining} remaining. Resume continues from section ${completedCount + 1}.`
+        : 'Prep paused after the last section. Click Resume to apply the result.');
+    panel.querySelector('.prep-diagnostic')?.remove();
+    if (diagnostic) {
+        const detail = document.createElement('details');
+        detail.className = 'prep-diagnostic';
+        detail.open = true;
+        const summary = document.createElement('summary');
+        summary.textContent = diagnostic.message;
+        detail.append(summary);
+        for (const [label, value] of [['Source', diagnostic.sourceText], ['Model response', diagnostic.responseText]]) {
+            if (value == null) continue;
+            const line = document.createElement('div');
+            line.textContent = `${label} — ${value || '(empty)'}`;
+            detail.append(line);
+        }
+        if (diagnostic.reveal) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn btn-secondary btn-xs';
+            button.textContent = diagnostic.localized ? 'Go to source text' : 'Go to chapter';
+            button.addEventListener('click', diagnostic.reveal);
+            detail.append(button);
+        }
+        panel.append(detail);
+    }
     panel.style.display = 'block';
     [resumeBtn, restartBtn, abortBtn].forEach(btn => {
         if (!btn) return;
@@ -3557,32 +3744,132 @@ function _hidePrepResumePanel() {
     if (panel) panel.style.display = 'none';
 }
 
-async function _checkAndShowPrepResume() {
-    const inputEl = document.getElementById('input-text');
-    if (!inputEl || !inputEl.value.trim()) return;
-    const textHash = _geminiPrepHash(inputEl.value);
-    const saved = await _loadPrepProgress(textHash);
-    if (saved && saved.outputs && saved.outputs.length > 0 && saved.sections) {
-        const geminiBtn = document.getElementById('gemini-process-btn');
-        _showPrepResumePanel(
-            saved.outputs.length,
-            saved.sections.length,
-            () => _runGeminiPrep(geminiBtn, inputEl.value, textHash, saved),
-            async () => {
-                await _clearPrepProgress(textHash);
-                await _runGeminiPrep(geminiBtn, inputEl.value, textHash, null);
-            },
-            async () => {
-                await _clearPrepProgress(textHash);
-                showNotification('Prep aborted. All progress discarded.', 'error');
-            }
-        );
+function _bookPrepCacheKey(projectId, text) {
+    if (projectId != null) return `book_${_geminiPrepHash(String(projectId), Infinity)}`;
+    try {
+        let key = sessionStorage.getItem('tts-story:book-prep-draft');
+        if (!key) {
+            key = `draft_${crypto.getRandomValues(new Uint32Array(2)).join('_')}`;
+            sessionStorage.setItem('tts-story:book-prep-draft', key);
+        }
+        return key;
+    } catch (error) {
+        return `draft_${_geminiPrepHash(text)}`;
     }
 }
 
-async function processWithGemini(buttonEl) {
+async function _findBookPrep(projectId, text) {
+    const key = _bookPrepCacheKey(projectId, text);
+    const saved = await _loadPrepProgress(key);
+    if (saved?.sections?.length && _bookPrepMatches(text, _bookPrepChapters(saved.sections))) {
+        return {key, saved};
+    }
+    const legacy = await _loadPrepProgress(_geminiPrepHash(text));
+    return {key, saved: legacy?.outputs?.length ? legacy : null};
+}
+
+async function _checkAndShowPrepResume() {
     const inputEl = document.getElementById('input-text');
-    if (!inputEl) return;
+    const button = document.getElementById('gemini-process-btn');
+    if (!inputEl?.value.trim() || button?.disabled) return;
+    _hidePrepResumePanel();
+    const text = inputEl.value;
+    const projectId = activeProjectId;
+    const {key, saved} = await _findBookPrep(projectId, text);
+    if (inputEl.value === text && activeProjectId === projectId && !button?.disabled && saved) {
+        await _restoreBookPrep(button, inputEl, key, saved, projectId);
+    }
+}
+
+async function _restoreBookPrep(button, input, key, saved, projectId) {
+    const chapters = _bookPrepChapters(saved.sections);
+    if (!_bookPrepMatches(input.value, chapters)) return false;
+    const headings = getEnabledSectionHeadings();
+    const prompt = getSelectedGeminiPromptOverride();
+    const outputs = _verifiedBookOutputs(saved.sections, saved.outputs, headings, prompt);
+    if (saved.text_hash && saved.text_hash !== key) {
+        const migrated = await _savePrepProgress(key, saved.sections, outputs, saved.known_speakers || [], saved.active_profile);
+        if (!migrated) showNotification('Unable to migrate the Prep checkpoint. The original cache is still available.', 'warning');
+    }
+    if (activeProjectId !== projectId || button?.disabled || !_bookPrepMatches(input.value, chapters)) return true;
+    _applyBookPrep(input, chapters, outputs);
+    const discarded = saved.outputs.filter(Boolean).length - outputs.filter(Boolean).length;
+    if (discarded > 0) {
+        const ready = chapters.filter(chapter => _bookPrepOutput(chapter, outputs)).length;
+        showNotification(`${ready} cached chapters passed validation. ${discarded} cached parts changed the source or had incomplete tags and will be prepared again.`, 'warning');
+    }
+    const failure = _bookPrepFailure(key);
+    const section = saved.sections[failure?.sectionIndex];
+    const diagnostic = section && failure.sourceHash === _geminiPrepHash(section.content, Infinity)
+        ? _prepFailureDetails(failure, section, projectId) : null;
+    _showBookPrepResume(button, key, {...saved, outputs}, chapters, projectId, diagnostic);
+    return true;
+}
+
+function _showBookPrepResume(button, key, saved, chapters, projectId, diagnostic = null) {
+    const ready = chapters.filter(chapter => _bookPrepOutput(chapter, saved.outputs)).length;
+    const next = chapters.find(chapter => !_bookPrepOutput(chapter, saved.outputs));
+    const message = next
+        ? `${ready} of ${chapters.length} chapters prepared. Resume starts at ${next.title}.`
+        : `All ${chapters.length} chapters prepared. Resume finishes speaker analysis.`;
+    const start = progress => {
+        if (activeProjectId !== projectId) return;
+        const current = document.getElementById('input-text')?.value;
+        if (current?.trim()) return _runGeminiPrep(button, current, key, progress);
+    };
+    _showPrepResumePanel(ready, chapters.length, () => start(saved), async () => {
+        await _clearPrepProgress(key);
+        _bookPrepFailure(key, null);
+        await start(null);
+    }, async () => {
+        await _clearPrepProgress(key);
+        _bookPrepFailure(key, null);
+        showNotification('Prep stopped. Chapters already applied are in the manuscript.', 'warning');
+    }, message, diagnostic);
+}
+
+function _showSavedPrep(buttonEl, text, textHash, saved, selection = null, diagnostic = null) {
+    _showPrepResumePanel(
+        saved.outputs.length,
+        saved.sections.length,
+        () => {
+            if (selection && document.getElementById('input-text')?.value !== text) {
+                return _retryPrepSelection(buttonEl, selection);
+            }
+            return _runGeminiPrep(buttonEl, text, textHash, saved, selection);
+        },
+        async () => {
+            await _clearPrepProgress(textHash);
+            if (selection) await _retryPrepSelection(buttonEl, selection);
+            else await _runGeminiPrep(buttonEl, text, textHash, null);
+        },
+        async () => {
+            await _clearPrepProgress(textHash);
+            showNotification('Prep aborted. All progress discarded.', 'error');
+        }, null, diagnostic
+    );
+}
+
+function _retryPrepSelection(button, selection) {
+    if (activeProjectId !== selection.projectId) return;
+    const text = document.getElementById('input-text')?.value;
+    if (!text?.trim()) return;
+    const current = manuscriptPrepChapters(manuscriptGetScript(text));
+    const chapters = selection.chapters.map(chapter => {
+        const same = current.filter(candidate => candidate.title === chapter.title);
+        return same.length === 1 ? same[0] : same.find(candidate => candidate.content === chapter.content);
+    });
+    if (chapters.some(chapter => !chapter)) {
+        showNotification('The chapter list changed. Choose the chapters again.', 'warning');
+        return;
+    }
+    return processWithGemini(button, {chapters, roles: manuscriptKnownRoles(manuscriptGetScript(text))});
+}
+
+async function processWithGemini(buttonEl, selection = null) {
+    const inputEl = document.getElementById('input-text');
+    const fullPrepButton = document.getElementById('gemini-process-btn');
+    if (!inputEl || fullPrepButton?.disabled) return;
 
     const text = inputEl.value;
     if (!text.trim()) {
@@ -3590,33 +3877,333 @@ async function processWithGemini(buttonEl) {
         return;
     }
 
-    const textHash = _geminiPrepHash(text);
-    const savedProgress = await _loadPrepProgress(textHash);
+    if (selection) {
+        selection = {
+            ...selection,
+            projectId: activeProjectId,
+            promptOverride: getSelectedGeminiPromptOverride(),
+            bookTitle: latestGeminiBookTitle,
+            speakerDescriptions: Object.fromEntries(selection.roles.flatMap(role => {
+                const description = speakerProfiles[normalizeSpeakerKey(role)]?.description?.trim();
+                return description ? [[role, description]] : [];
+            }))
+        };
+    }
+    const projectId = activeProjectId;
+    const {key: textHash, saved: savedProgress} = selection
+        ? {key: `chapters_${_geminiPrepHash(JSON.stringify([text, selection]), Infinity)}`}
+        : await _findBookPrep(projectId, text);
+    const selectedProgress = selection ? await _loadPrepProgress(textHash) : null;
 
-    if (savedProgress && savedProgress.outputs && savedProgress.outputs.length > 0 && savedProgress.sections) {
-        _showPrepResumePanel(
-            savedProgress.outputs.length,
-            savedProgress.sections.length,
-            () => _runGeminiPrep(buttonEl, text, textHash, savedProgress),
-            async () => {
-                await _clearPrepProgress(textHash);
-                await _runGeminiPrep(buttonEl, text, textHash, null);
-            },
-            async () => {
-                await _clearPrepProgress(textHash);
-                showNotification('Prep aborted. All progress discarded.', 'error');
-            }
-        );
+    if (fullPrepButton?.disabled || inputEl.value !== text || activeProjectId !== projectId) return;
+    if (selectedProgress?.outputs?.length && selectedProgress.sections) {
+        _showSavedPrep(buttonEl, text, textHash, selectedProgress, selection);
         return;
     }
+    if (savedProgress && await _restoreBookPrep(buttonEl, inputEl, textHash, savedProgress, projectId)) return;
 
-    await _runGeminiPrep(buttonEl, text, textHash, null);
+    await _runGeminiPrep(buttonEl, text, textHash, null, selection);
 }
 
-async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
+function _bookPrepChapters(sections) {
+    const chapters = [];
+    sections.forEach((section, index) => {
+        if (!chapters.length || (section.chapter_index == null
+            ? section.title : section.chapter_index !== sections[index - 1].chapter_index)) {
+            chapters.push({title: section.title || 'Full Story', start: index, end: index, source: ''});
+        }
+        const chapter = chapters.at(-1);
+        chapter.end = index + 1;
+        chapter.source = [chapter.source, section.content].filter(Boolean).join('\n\n');
+    });
+    return chapters;
+}
+
+function _bookPrepMatches(text, chapters) {
+    const current = manuscriptPrepChapters(manuscriptGetScript(text), true);
+    return current.length === chapters.length
+        && current.every((part, index) => part.title === chapters[index].title
+            || manuscriptChapterWords(part.content) === manuscriptChapterWords(chapters[index].source));
+}
+
+function _bookPrepOutput(chapter, outputs) {
+    const parts = outputs.slice(chapter.start, chapter.end);
+    return parts.length === chapter.end - chapter.start && parts.every(Boolean) ? parts.join('\n\n') : '';
+}
+
+function _bookPrepFailure(key, failure) {
+    try {
+        const storageKey = `tts-story:prep-failure:${key}`;
+        if (failure === undefined) return JSON.parse(localStorage.getItem(storageKey));
+        if (failure) localStorage.setItem(storageKey, JSON.stringify(failure));
+        else localStorage.removeItem(storageKey);
+    } catch (error) {
+        // The current run can still display details with storage unavailable.
+    }
+    return null;
+}
+
+function _prepFailureDetails(failure, section, projectId) {
+    return {
+        ...failure,
+        localized: Boolean(failure.range),
+        reveal() {
+            if (activeProjectId !== projectId) return;
+            const text = document.getElementById('input-text')?.value;
+            if (!text) return;
+            const chapters = manuscriptPrepChapters(manuscriptGetScript(text), true);
+            const indexed = chapters[failure.chapterIndex];
+            const matching = chapters.filter(chapter => chapter.title === failure.title);
+            const part = indexed?.title === failure.title ? indexed : matching.length === 1 ? matching[0] : null;
+            if (!part) {
+                showNotification('Prep could not find this chapter in the current manuscript.', 'warning');
+                return;
+            }
+            const raw = text.slice(part.start.position, part.end.position);
+            if (failure.range) {
+                const source = _prepComparison(section.content);
+                const live = _prepComparison(part.content);
+                const needle = source.tokens.join('');
+                const haystack = live.tokens.join('');
+                const at = needle ? haystack.indexOf(needle) : -1;
+                const index = source.offsets.findIndex(([, end]) => end > failure.range[0]);
+                if (at >= 0 && haystack.indexOf(needle, at + 1) === -1) {
+                    const base = part.start.position + raw.length - raw.trimStart().length - part.start.opening.length;
+                    const matchIndex = [...haystack.slice(0, at)].length + (index < 0 ? source.offsets.length - 1 : index);
+                    const span = live.offsets[matchIndex];
+                    if (span && base + span[0] >= part.start.position && base + span[1] <= part.end.position) {
+                        const start = base + (index < 0 ? span[1] : span[0]);
+                        const width = index < 0 ? 0 : failure.range[1] - failure.range[0];
+                        manuscriptRevealRange(start, Math.min(start + Math.max(width, span[1] - span[0]), part.end.position));
+                        return;
+                    }
+                }
+                showNotification('The source has changed. Showing the chapter heading.', 'info');
+            }
+            const start = part.start.position;
+            manuscriptRevealRange(start, Math.min(start + failure.title.length, part.end.position));
+        },
+    };
+}
+
+function _samePrepInput(left, right) {
+    return left.replace(/\s+/gu, '') === right.replace(/\s+/gu, '')
+        && manuscriptChapterWords(left) === manuscriptChapterWords(right);
+}
+
+async function _buildPrepSections(chapters) {
+    const response = await fetch('/api/gemini/sections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({selected_chapters: chapters.map(({title, content}) => ({title, content}))}),
+    });
+    const data = await response.json();
+    if (!data.success || !data.sections?.length) throw new Error(data.error || 'Unable to build LLM sections');
+    return data.sections;
+}
+
+async function _refreshBookPrepInput(text, chapters, sections, outputs) {
+    const current = manuscriptPrepChapters(manuscriptGetScript(text), true);
+    const changed = chapters.map((chapter, index) => {
+        const live = current[index].content;
+        return !_bookPrepOutput(chapter, outputs) && !_samePrepInput(live, chapter.source);
+    });
+    if (!changed.some(Boolean)) return {sections, outputs};
+
+    const rebuilt = await _buildPrepSections(current.filter((_, index) => changed[index]));
+    const updatedSections = [], updatedOutputs = [];
+    let replacedIndex = 0, cursor = 0;
+    chapters.forEach((chapter, index) => {
+        if (changed[index]) {
+            while (rebuilt[cursor]?.chapter_index === replacedIndex) {
+                updatedSections.push({...rebuilt[cursor++], chapter_index: index});
+                updatedOutputs.push(null);
+            }
+            replacedIndex += 1;
+        } else {
+            for (let part = chapter.start; part < chapter.end; part++) {
+                updatedSections.push({...sections[part], chapter_index: index});
+                updatedOutputs.push(outputs[part]);
+            }
+        }
+    });
+    return {sections: updatedSections, outputs: updatedOutputs};
+}
+
+function _applyBookPrep(input, chapters, outputs, only = null) {
+    const text = input.value;
+    const current = manuscriptPrepChapters(manuscriptGetScript(text), true);
+    if (current.length !== chapters.length) return 0;
+    const inject = [], sections = [], results = [];
+    const compactMarkup = value => value.replace(/\s+/gu, '');
+    current.forEach((part, index) => {
+        const chapter = chapters[index];
+        if (only && chapter !== only) return;
+        const output = _bookPrepOutput(chapter, outputs);
+        if (output && compactMarkup(part.content) !== compactMarkup(output)
+            && compactMarkup(part.content) === compactMarkup(chapter.source)
+            && manuscriptChapterWords(part.content) === manuscriptChapterWords(chapter.source)) {
+            sections.push({chapter_index: inject.length});
+            inject.push(part);
+            results.push(output);
+        }
+    });
+    if (!inject.length) return 0;
+    const updated = manuscriptApplyPreparedChapters(text, inject, sections, results);
+    // Preserve the text selection and scroll while a background chapter lands.
+    let start = 0, oldEnd = text.length, newEnd = updated.length;
+    while (start < oldEnd && start < newEnd && text[start] === updated[start]) start += 1;
+    while (oldEnd > start && newEnd > start && text[oldEnd - 1] === updated[newEnd - 1]) {
+        oldEnd -= 1;
+        newEnd -= 1;
+    }
+    const {scrollTop, scrollLeft} = input;
+    input.setRangeText(updated.slice(start, newEnd), start, oldEnd, 'preserve');
+    input.scrollTop = scrollTop;
+    input.scrollLeft = scrollLeft;
+    input.dispatchEvent(new CustomEvent('input', {bubbles: true, detail: {bookPrep: true}}));
+    return inject.length;
+}
+
+function _prepSourceText(text, keepOffsets = false, keepCues = true) {
+    const blank = whole => keepOffsets ? whole.replace(/[^\r\n]/g, ' ') : ' ';
+    const spoken = text.replace(/\[(direction|emotion)\][\s\S]*?\[\/\1\]/gi, blank);
+    const speakers = new Set([...spoken.matchAll(/\[\/([a-z][a-z0-9_-]*)\]/gi)].map(match => match[1].toLowerCase()));
+    return spoken.replace(/\[(\/?)([a-z][a-z0-9_-]*)\]/gi, (whole, close, tag) => {
+        const name = tag.toLowerCase();
+        return keepCues && !close && _TAG_EXPRESSIONS.has(name) && !speakers.has(name) ? whole : blank(whole);
+    });
+}
+
+function _prepDecorativePauses(text, prompt, convert = () => '******') {
+    if (!/decorative (?:scene-break|line)/i.test(prompt)) return text;
+    return text.replace(/^[^\S\r\n]*\*(?:[^\S\r\n]*\*){2,}[^\S\r\n]*$/gm,
+        (line, offset) => ['***', '******'].includes(line.trim()) ? line : convert(line, offset));
+}
+
+function _prepComparison(text, prompt = '', words = false) {
+    const spoken = _prepSourceText(text, true, !words);
+    const offsets = [], tokens = [];
+    const append = (value, start) => {
+        for (const match of value.matchAll(words ? /[\p{L}\p{M}\p{N}]+/gu : /\S/gu)) {
+            tokens.push(words ? match[0].normalize('NFKC').toLowerCase() : match[0]);
+            offsets.push([start + match.index, start + match.index + match[0].length]);
+        }
+    };
+    let cursor = 0;
+    _prepDecorativePauses(spoken, prompt, (line, offset) => {
+        append(spoken.slice(cursor, offset), cursor);
+        const firstStar = offset + line.indexOf('*');
+        const lastStar = offset + line.lastIndexOf('*') + 1;
+        if (!words) {
+            tokens.push(...'******');
+            for (let i = 0; i < 6; i++) offsets.push([firstStar, lastStar]);
+        }
+        cursor = offset + line.length;
+        return line;
+    });
+    append(spoken.slice(cursor), cursor);
+    return {tokens, offsets};
+}
+
+function _prepExcerpt(text, start, end = start) {
+    const spoken = _prepSourceText(text, true);
+    const excerpt = spoken.slice(Math.max(0, start - 65), Math.min(spoken.length, Math.min(end, start + 75) + 65));
+    return excerpt.replace(/\s+/gu, ' ').trim();
+}
+
+function _prepDifference(source, output, prompt, words) {
+    const expected = _prepComparison(source, prompt, words);
+    const actual = _prepComparison(output, '', words);
+    let first = 0;
+    while (first < expected.tokens.length && first < actual.tokens.length
+        && expected.tokens[first] === actual.tokens[first]) first += 1;
+    let tail = 0;
+    while (tail < expected.tokens.length - first && tail < actual.tokens.length - first
+        && expected.tokens.at(-1 - tail) === actual.tokens.at(-1 - tail)) tail += 1;
+    const excerpt = (text, comparison) => {
+        const {tokens, offsets} = comparison;
+        const start = offsets[first]?.[0] ?? offsets.at(-1)?.[1] ?? 0;
+        const changed = tokens.length - tail - first;
+        const end = changed > 0 ? offsets[first + Math.min(changed, 24) - 1][1] : start;
+        const spoken = _prepSourceText(text, true);
+        const before = spoken.slice(Math.max(0, start - 60), start);
+        const focus = spoken.slice(start, end).replace(/\s+/gu, ' ').trim() || '∅';
+        const after = spoken.slice(end, end + 60);
+        return {start, end, text: `${before}⟦${focus}${changed > 24 ? '…' : ''}⟧${after}`.replace(/\s+/gu, ' ').trim()};
+    };
+    const sourceExcerpt = excerpt(source, expected);
+    const responseExcerpt = excerpt(output, actual);
+    const {start, end} = sourceExcerpt;
+    const line = source.slice(0, start).split('\n').length;
+    return {
+        message: `The model changed or omitted source text or punctuation (source line ${line}).`,
+        range: [start, end],
+        sourceText: sourceExcerpt.text,
+        responseText: responseExcerpt.text,
+    };
+}
+
+function _prepMarkupIssue(output, source, markup, prompt = '') {
+    const snippet = markup.responseText ?? output.slice(Math.max(0, markup.pos - 45), markup.pos + 110).trim();
+    const prefix = _prepComparison(output.slice(0, markup.pos)).tokens;
+    const expected = _prepComparison(source, prompt);
+    const actual = _prepComparison(output).tokens;
+    const aligned = actual.length === expected.tokens.length
+        && actual.every((token, index) => token === expected.tokens[index]);
+    // On rejected opening-tag output, the backend supplies a short spoken anchor.
+    // Locate it only when it occurs once in the source.
+    const anchor = (markup.anchor || '').replace(/\s+/gu, '');
+    const text = expected.tokens.join('');
+    const at = anchor ? text.indexOf(anchor) : -1;
+    const unique = at >= 0 && text.indexOf(anchor, at + 1) === -1;
+    const index = unique ? [...text.slice(0, at)].length : aligned ? prefix.length : -1;
+    const span = expected.offsets[index];
+    return {
+        message: markup.line ? `${markup.message} Model response line ${markup.line}.` : markup.message,
+        range: span,
+        sourceText: span ? _prepExcerpt(source, span[0], span[1]) : null,
+        responseText: snippet,
+    };
+}
+
+function _bookPrepIssue(output, source, headings, prompt, details = false, wordsOnly = false) {
+    const expected = _prepDecorativePauses(_prepSourceText(source || ''), prompt);
+    const actual = _prepSourceText(output || '');
+    const changed = !wordsOnly && expected.replace(/\s+/gu, '') !== actual.replace(/\s+/gu, '');
+    if (changed || manuscriptChapterWords(expected) !== manuscriptChapterWords(actual)) {
+        return details ? _prepDifference(source, output, prompt, !changed)
+            : 'The model changed or omitted source text or punctuation.';
+    }
+    const parsed = manuscriptParseSegments(output);
+    const unvoiced = manuscriptBuildBlocks(output, parsed, manuscriptHeadingPattern(headings))
+        .find(block => block.type === 'unvoiced' && /[\p{L}\p{N}]/u.test(block.text));
+    const tagIssue = getSpeakerTagIssues(output)[0];
+    if (parsed.hasSpeakerTags && !unvoiced && !tagIssue) return '';
+    const message = tagIssue?.message ?? (unvoiced ? 'A passage is outside a speaker block.' : 'The response has no speaker blocks.');
+    return details ? _prepMarkupIssue(output, source, {message, pos: tagIssue?.pos ?? unvoiced?.start ?? 0}, prompt)
+        : message;
+}
+
+function _verifiedBookOutputs(sections, outputs, headings, prompt) {
+    return Array.from({length: sections.length}, (_, index) => {
+        const output = outputs[index];
+        return output && !_bookPrepIssue(output, sections[index].content, headings, prompt) ? output : null;
+    });
+}
+
+async function _runGeminiPrep(buttonEl, text, textHash, savedProgress, selection = null) {
     const inputEl = document.getElementById('input-text');
+    const fullPrepButton = document.getElementById('gemini-process-btn');
+    const chapterPrepButton = document.getElementById('gemini-prep-chapters-btn');
+    if (fullPrepButton?.disabled) return;
+    if (selection && (inputEl.value !== text || activeProjectId !== selection.projectId)) {
+        showNotification('The manuscript or project changed. Choose the chapters again.', 'warning');
+        return;
+    }
+    const projectId = selection?.projectId ?? activeProjectId;
     const enabledHeadings = getEnabledSectionHeadings();
-    const promptOverride = getSelectedGeminiPromptOverride();
+    const promptOverride = selection ? selection.promptOverride : getSelectedGeminiPromptOverride();
     updateGeminiProgress({ visible: true, label: 'Preparing LLM request…', count: '', fill: 5 });
 
     const originalLabel = buttonEl ? buttonEl.textContent : '';
@@ -3624,6 +4211,8 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
         buttonEl.disabled = true;
         buttonEl.textContent = 'Prepping…';
     }
+    if (fullPrepButton) fullPrepButton.disabled = true;
+    if (chapterPrepButton) chapterPrepButton.disabled = true;
 
     _geminiPrepPauseRequested = false;
     _geminiPrepAbortRequested = false;
@@ -3646,7 +4235,7 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
         abortBtn.disabled = false;
         abortBtn.onclick = () => {
             _geminiPrepAbortRequested = true;
-            abortBtn.textContent = 'Aborting…';
+            abortBtn.textContent = 'Stopping…';
             abortBtn.disabled = true;
             if (pauseBtn) { pauseBtn.disabled = true; }
         };
@@ -3654,21 +4243,25 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
 
     showNotification('Preparing text with the selected LLM...', 'info');
 
+    let chapters, bookProgress, failure, failureSource;
+    const stopBook = async () => {
+        await _clearPrepProgress(textHash);
+        _bookPrepFailure(textHash, null);
+        showNotification('Prep stopped. Chapters already applied are in the manuscript.', 'warning');
+    };
     try {
+        const roleContext = selection
+            ? {roles: selection.roles || [], descriptions: selection.speakerDescriptions}
+            : getProjectRoleContext(text);
         let sections, outputs, knownSpeakers, activeProfile;
 
         if (savedProgress) {
             sections = savedProgress.sections;
             outputs = savedProgress.outputs.slice();
-            knownSpeakers = new Set(savedProgress.known_speakers || []);
+            knownSpeakers = new Set([...(selection ? savedProgress.known_speakers || [] : []), ...roleContext.roles]);
             activeProfile = savedProgress.active_profile || '';
-            latestGeminiBookTitle = resolveBookTitleFromSections(sections) || latestGeminiBookTitle;
-            updateGeminiProgress({
-                visible: true,
-                label: `Resuming from section ${outputs.length + 1} of ${sections.length}…`,
-                count: `${outputs.length} / ${sections.length}`,
-                fill: Math.round((outputs.length / sections.length) * 100)
-            });
+            if (!selection) latestGeminiBookTitle = resolveBookTitleFromSections(sections) || latestGeminiBookTitle;
+            updateGeminiProgress({visible: true, label: 'Checking saved Prep results…'});
         } else {
             updateGeminiProgress({
                 visible: true,
@@ -3677,56 +4270,86 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
                 fill: 15
             });
 
-            const sectionsResponse = await fetch('/api/gemini/sections', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    text,
-                    prefer_chapters: true,
-                    section_headings: enabledHeadings
-                })
-            });
-
-            const sectionsData = await sectionsResponse.json();
-            if (!sectionsData.success) {
-                throw new Error(sectionsData.error || 'Unable to build LLM sections');
-            }
-
-            sections = sectionsData.sections || [];
-            if (!sections.length) {
-                throw new Error('No sections were generated for LLM processing.');
-            }
-            latestGeminiBookTitle = resolveBookTitleFromSections(sections) || latestGeminiBookTitle;
+            const requestedChapters = selection?.chapters || manuscriptPrepChapters(manuscriptGetScript(text), true);
+            sections = await _buildPrepSections(requestedChapters);
+            if (!selection) latestGeminiBookTitle = resolveBookTitleFromSections(sections) || latestGeminiBookTitle;
 
             outputs = [];
-            knownSpeakers = new Set();
+            knownSpeakers = new Set(roleContext.roles);
             activeProfile = '';
-            if (currentStats?.speakers?.length) {
-                currentStats.speakers.forEach(name => {
-                    if (typeof name === 'string' && name.trim()) {
-                        knownSpeakers.add(name.trim().toLowerCase());
-                    }
-                });
+        }
+
+        const bookChapterBySection = [];
+        if (!selection) {
+            chapters = _bookPrepChapters(sections);
+            if (!_bookPrepMatches(text, chapters)) {
+                throw new Error('The saved chapter list no longer matches the manuscript headings.');
             }
+            outputs = _verifiedBookOutputs(sections, outputs, enabledHeadings, promptOverride);
+            if (savedProgress) {
+                ({sections, outputs} = await _refreshBookPrepInput(text, chapters, sections, outputs));
+                if (inputEl.value !== text || activeProjectId !== projectId) return;
+                chapters = _bookPrepChapters(sections);
+            }
+            chapters.forEach(chapter => {
+                for (let i = chapter.start; i < chapter.end; i++) bookChapterBySection[i] = chapter;
+            });
+            _applyBookPrep(inputEl, chapters, outputs);
+            if (savedProgress) {
+                for (const tag of castTagsInText(inputEl.value)) knownSpeakers.add(tag);
+            }
+            bookProgress = {sections, outputs, known_speakers: [...knownSpeakers], active_profile: activeProfile};
         }
 
         const MAX_RETRIES = 5;
         const RETRY_BASE_DELAY_MS = 8000;
-        const resumeFrom = outputs.length;
+        const resumeFrom = selection ? outputs.length : 0;
+        let chapterStart = resumeFrom;
+        if (selection && sections[resumeFrom]) {
+            while (chapterStart > 0 && sections[chapterStart - 1].chapter_index === sections[resumeFrom].chapter_index) {
+                chapterStart -= 1;
+            }
+        }
 
         for (let i = resumeFrom; i < sections.length; i++) {
+            if (!selection && outputs[i]) continue;
+            if (!selection && activeProjectId !== projectId) return;
             const section = sections[i];
-            const currentIndex = i + 1;
+            const chapter = selection?.chapters[section.chapter_index];
+            const bookChapter = bookChapterBySection[i];
+            const title = chapter?.title || bookChapter?.title || `Section ${i + 1}`;
+            const chapterIndex = chapter ? undefined : chapters.indexOf(bookChapter);
+            const part = bookChapter && bookChapter.end - bookChapter.start > 1
+                ? ` (part ${i - bookChapter.start + 1} of ${bookChapter.end - bookChapter.start})` : '';
+            const reject = (issue, source = section, sectionIndex = i) => {
+                const {message, ...details} = typeof issue === 'string' ? {message: issue} : issue;
+                failureSource = source;
+                failure = {...details, title, chapterIndex, sectionIndex,
+                    sourceHash: _geminiPrepHash(source.content, Infinity), message: `${title}${part} — ${message}`};
+                return new Error(failure.message);
+            };
+            const done = selection ? outputs.length : chapters.filter(part => _bookPrepOutput(part, outputs)).length;
+            const total = selection ? sections.length : chapters.length;
             updateGeminiProgress({
                 visible: true,
-                label: `Processing section ${currentIndex} of ${sections.length}…`,
-                count: `${currentIndex} / ${sections.length}`,
-                fill: Math.round((currentIndex / sections.length) * 100)
+                label: `Preparing ${title}… Leave this chapter unchanged until it finishes.`,
+                count: `${done} / ${total}`,
+                fill: Math.round((done / total) * 100)
             });
 
             const payload = {
                 content: section.content || ''
             };
+            if (!chapter && Object.keys(roleContext.descriptions || {}).length) {
+                payload.speaker_descriptions = roleContext.descriptions;
+            }
+            if (chapter) {
+                payload.chapter_context = {
+                    book_title: selection.bookTitle,
+                    chapter_title: chapter.title,
+                    speaker_descriptions: selection.speakerDescriptions
+                };
+            }
             if (promptOverride) {
                 payload.prompt_override = promptOverride;
             }
@@ -3738,22 +4361,50 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
             }
 
             let sectionData = null;
+            let retriedOutput = false;
             let retryAttempt = 0;
             let retryProfileId = payload.preferred_profile || '';
             while (true) {
-                const sectionResponse = await fetch('/api/gemini/process-section', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
+                let sectionResponse;
+                try {
+                    sectionResponse = await fetch('/api/gemini/process-section', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    sectionData = await sectionResponse.json();
+                } catch (error) {
+                    throw reject(`Could not read the Prep server response. ${error.message}`);
+                }
 
-                sectionData = await sectionResponse.json();
+                if (!selection && (activeProjectId !== projectId || _geminiPrepAbortRequested)) {
+                    if (_geminiPrepAbortRequested) await stopBook();
+                    return;
+                }
+                const outputIssue = !selection && sectionData.success
+                    ? _bookPrepIssue(sectionData.result_text || '', section.content, enabledHeadings, promptOverride, true) : '';
+                if (sectionData.success && !outputIssue) break;
 
-                if (sectionData.success) break;
+                const markupError = sectionData.opening_tag_error
+                    || /opening-tag|preceding direction|followed immediately|unclosed|unexpected closing tag/i.test(sectionData.error || '');
+                if (!selection && promptOverride && !retriedOutput && (outputIssue || markupError)) {
+                    retriedOutput = true;
+                    const reason = outputIssue?.message || sectionData.error;
+                    const focus = outputIssue ? _prepExcerpt(section.content, outputIssue.range?.[0] ?? 0)
+                        : sectionData.opening_tag_error?.anchor;
+                    payload.prompt_override = `${promptOverride}\n\nThe previous attempt was rejected. ${reason} Copy every source span, including repeated phrases and the last paragraph. Verify the complete word and punctuation sequence after stripping markup. Put a paired direction on its own line immediately before each speaker opening line.${focus ? ` Pay special attention to this excerpt from the source: ${JSON.stringify(focus)}.` : ''}`;
+                    updateGeminiProgress({visible: true,
+                        label: `Retrying ${title} after a source or markup error. Leave this chapter unchanged.`});
+                    continue;
+                }
+                if (outputIssue) throw reject(outputIssue);
 
                 const isRetryable = sectionData.retryable === true || sectionResponse.status === 503;
                 if (!isRetryable) {
-                    throw new Error(sectionData.error || `The LLM failed on section ${currentIndex}`);
+                    const message = sectionData.error || 'The LLM rejected this part.';
+                    throw reject(sectionData.opening_tag_error
+                        ? _prepMarkupIssue('', section.content, {message, ...sectionData.opening_tag_error}, promptOverride)
+                        : message);
                 }
 
                 const reportedRetryProfile = sectionData.retry_profile?.id || payload.preferred_profile || '';
@@ -3766,7 +4417,7 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
                 if (retryAttempt >= MAX_RETRIES) {
                     const nextProfile = sectionData.next_profile || null;
                     if (!nextProfile?.id) {
-                        throw new Error(sectionData.error || `The LLM failed on section ${currentIndex}`);
+                        throw reject(sectionData.error || 'The LLM rejected this part.');
                     }
                     const previousName = sectionData.retry_profile?.name || retryProfileId || 'current LLM profile';
                     retryProfileId = nextProfile.id;
@@ -3784,9 +4435,9 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
                 const delaySec = Math.round((RETRY_BASE_DELAY_MS * retryAttempt) / 1000);
                 updateGeminiProgress({
                     visible: true,
-                    label: `Section ${currentIndex}: ${sectionData.retry_profile?.name || 'LLM'} busy — retrying in ${delaySec}s (${retryAttempt}/${MAX_RETRIES})…`,
-                    count: `${currentIndex} / ${sections.length}`,
-                    fill: Math.round((currentIndex / sections.length) * 100)
+                    label: `${title}: ${sectionData.retry_profile?.name || 'LLM'} busy — retrying in ${delaySec}s (${retryAttempt}/${MAX_RETRIES})…`,
+                    count: `${done} / ${total}`,
+                    fill: Math.round((done / total) * 100)
                 });
                 await new Promise(resolve => setTimeout(resolve, RETRY_BASE_DELAY_MS * retryAttempt));
             }
@@ -3802,6 +4453,24 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
                 showNotification(`Primary LLM was unavailable. Continuing with ${profileUsed.name} (${profileUsed.provider}: ${profileUsed.model || 'default model'}).`, 'warning');
             }
 
+            if (_geminiPrepAbortRequested) {
+                await _clearPrepProgress(textHash);
+                showNotification('Prep aborted. All progress discarded.', 'error');
+                return;
+            }
+            const output = sectionData.result_text || '';
+            if (chapter && !output.trim()) throw reject('The model returned empty text.');
+            if (chapter && sections[i + 1]?.chapter_index !== section.chapter_index) {
+                const prepared = [...outputs.slice(chapterStart), output].join('\n\n');
+                const issue = _bookPrepIssue(prepared, chapter.content, enabledHeadings, '', true, true);
+                if (issue) {
+                    if (chapterStart < outputs.length) {
+                        await _savePrepProgress(textHash, sections, outputs.slice(0, chapterStart), knownSpeakers, activeProfile);
+                    }
+                    throw reject(issue, chapter, chapterStart);
+                }
+                chapterStart = i + 1;
+            }
             if (Array.isArray(sectionData.speakers)) {
                 sectionData.speakers.forEach(speaker => {
                     if (typeof speaker === 'string' && speaker.trim()) {
@@ -3809,8 +4478,34 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
                     }
                 });
             }
-            outputs.push(sectionData.result_text || '');
-            await _savePrepProgress(textHash, sections, outputs, knownSpeakers, activeProfile);
+            if (selection) {
+                outputs.push(output);
+            } else {
+                outputs[i] = output;
+                _bookPrepFailure(textHash, null);
+                bookProgress.known_speakers = [...knownSpeakers];
+                bookProgress.active_profile = activeProfile;
+            }
+            const persisted = await _savePrepProgress(textHash, sections, outputs, knownSpeakers, activeProfile);
+            if (!selection) {
+                if (activeProjectId !== projectId) return;
+                if (_geminiPrepAbortRequested) {
+                    await stopBook();
+                    return;
+                }
+                if (_bookPrepOutput(bookChapter, outputs)) {
+                    const applied = _applyBookPrep(inputEl, chapters, outputs, bookChapter);
+                    if (!applied) {
+                        const live = manuscriptPrepChapters(manuscriptGetScript(inputEl.value), true);
+                        const liveChapter = live[chapters.indexOf(bookChapter)];
+                        const generated = _bookPrepOutput(bookChapter, outputs);
+                        if (liveChapter?.content.replace(/\s+/gu, '') !== generated.replace(/\s+/gu, '')) {
+                            showNotification(`${title} changed during Prep. Your edit was kept.`, 'warning');
+                        }
+                    }
+                }
+                if (!persisted) throw new Error(`${title}: unable to save the Prep checkpoint.`);
+            }
 
             if (_geminiPrepAbortRequested) {
                 await _clearPrepProgress(textHash);
@@ -3819,17 +4514,14 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
             }
 
             if (_geminiPrepPauseRequested) {
-                _showPrepResumePanel(
-                    outputs.length,
-                    sections.length,
-                    () => _runGeminiPrep(buttonEl, text, textHash, { sections, outputs, known_speakers: Array.from(knownSpeakers), active_profile: activeProfile }),
-                    async () => {
-                        await _clearPrepProgress(textHash);
-                        await _runGeminiPrep(buttonEl, text, textHash, null);
-                    },
-                    async () => { await _clearPrepProgress(textHash); showNotification('Prep aborted. All progress discarded.', 'error'); }
-                );
-                showNotification(`Prep paused at section ${outputs.length} of ${sections.length}. Progress saved — click Resume to continue.`, 'warning');
+                if (selection) {
+                    _showSavedPrep(buttonEl, text, textHash, {
+                        sections, outputs, known_speakers: Array.from(knownSpeakers), active_profile: activeProfile
+                    }, selection);
+                } else {
+                    _showBookPrepResume(buttonEl, textHash, bookProgress, chapters, projectId);
+                }
+                showNotification('Prep paused. Progress saved. Click Resume to continue.', 'warning');
                 return;
             }
         }
@@ -3841,8 +4533,18 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
             fill: 100
         });
 
-        await _clearPrepProgress(textHash);
-        inputEl.value = outputs.join('\n\n').trim();
+        if (selection) {
+            if (inputEl.value !== text || activeProjectId !== selection.projectId) {
+                showNotification('The manuscript or project changed during Prep. The chapter results were kept for Resume.', 'warning');
+                return;
+            }
+            inputEl.value = manuscriptApplyPreparedChapters(text, selection.chapters, sections, outputs);
+            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+            const count = selection.chapters.length;
+            await _clearPrepProgress(textHash);
+            showNotification(`Prepared ${count} ${count === 1 ? 'chapter' : 'chapters'}. Save the project to keep the result.`, 'success');
+            return;
+        }
 
         lastAnalyzedText = '';
         if (pauseBtn) pauseBtn.disabled = true;
@@ -3861,23 +4563,35 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
                 count: 'Final step',
                 indeterminate: true
             });
-            await fetchSpeakerProfiles();
+            await fetchSpeakerProfiles({keepImported: true});
         }
+        await _clearPrepProgress(textHash);
+        showNotification(`Prepared ${chapters.length} ${chapters.length === 1 ? 'chapter' : 'chapters'}. Save the project to keep the result.`, 'success');
     } catch (error) {
         console.error('LLM processing failed:', error);
+        const diagnostic = failure ? _prepFailureDetails(failure, failureSource, projectId) : {message: error.message};
+        if (bookProgress && activeProjectId === projectId) {
+            if (failure) {
+                _bookPrepFailure(textHash, failure);
+                await _savePrepProgress(textHash, bookProgress.sections, bookProgress.outputs,
+                    bookProgress.known_speakers, bookProgress.active_profile);
+            }
+            if (activeProjectId !== projectId) return;
+            _showBookPrepResume(buttonEl, textHash, bookProgress, chapters, projectId, diagnostic);
+            showNotification(error.message, 'warning');
+            return;
+        }
+        if (!selection && activeProjectId !== projectId) return;
         const saved = await _loadPrepProgress(textHash);
-        if (saved && saved.outputs && saved.outputs.length > 0) {
-            _showPrepResumePanel(
-                saved.outputs.length,
-                saved.sections.length,
-                () => _runGeminiPrep(buttonEl, text, textHash, saved),
-                async () => {
-                    await _clearPrepProgress(textHash);
-                    await _runGeminiPrep(buttonEl, text, textHash, null);
-                },
-                async () => { await _clearPrepProgress(textHash); showNotification('Prep aborted. All progress discarded.', 'error'); }
-            );
-            showNotification(`Prep stopped at section ${saved.outputs.length} of ${saved.sections.length}. Progress saved — click Resume to continue.`, 'warning');
+        if (selection && failure && (!saved?.sections?.length || !saved.outputs.length)) {
+            _showPrepResumePanel(0, 1, () => _retryPrepSelection(buttonEl, selection),
+                () => _retryPrepSelection(buttonEl, selection), null,
+                'Prep stopped before completing the first section.', diagnostic);
+        } else if (saved?.outputs?.length) {
+            _showSavedPrep(buttonEl, text, textHash, saved, selection, diagnostic);
+            showNotification(selection
+                ? `${error.message} Progress saved. Choose Resume or Restart.`
+                : `Prep stopped at section ${saved.outputs.length} of ${saved.sections.length}. Progress saved — click Resume to continue.`, 'warning');
         } else {
             alert(error.message || 'Failed to process with the selected LLM');
         }
@@ -3886,6 +4600,8 @@ async function _runGeminiPrep(buttonEl, text, textHash, savedProgress) {
             buttonEl.disabled = false;
             buttonEl.textContent = originalLabel || 'Prep text';
         }
+        if (fullPrepButton) fullPrepButton.disabled = false;
+        if (chapterPrepButton) chapterPrepButton.disabled = false;
         const pauseBtn = document.getElementById('gemini-pause-btn');
         if (pauseBtn) { pauseBtn.textContent = 'Pause'; pauseBtn.disabled = false; }
         const abortBtnFin = document.getElementById('gemini-abort-btn');
@@ -4105,9 +4821,8 @@ document.addEventListener('DOMContentLoaded', () => {
     initTabs();
     loadHealthStatus();
     setupEventListeners();
-    preloadGenerationControls();
+    const generationControlsReady = preloadGenerationControls();
     initDefaultVoiceFxPanel();
-    _checkAndShowPrepResume();
     if (typeof loadLibraryItems === 'function') {
         loadLibraryItems();
     }
@@ -4133,6 +4848,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
     document.addEventListener('keydown', closeTopmostGenerateModalOnEscape);
+    if (window.TTSStoryWorkspace) window.TTSStoryWorkspace.init(generationControlsReady);
+    else _checkAndShowPrepResume();
 });
 
 function initVoiceDropdownFilters() {
@@ -4159,12 +4876,14 @@ function initAutoAnalyze() {
     const input = document.getElementById('input-text');
     if (!input) return;
 
-    input.addEventListener('input', () => {
+    input.addEventListener('input', event => {
+        if (event.detail?.bookPrep) return;
         if (analyzeDebounceTimer) {
             clearTimeout(analyzeDebounceTimer);
         }
 
         analyzeDebounceTimer = setTimeout(async () => {
+            if (pendingProjectLoad) return;
             const text = input.value;
             if (!text.trim()) {
                 currentStats = null;
@@ -4311,6 +5030,7 @@ function setupEventListeners() {
     const batchPrefixInput = document.getElementById('speaker-batch-prefix');
     const batchCandidateCountInput = document.getElementById('speaker-batch-candidate-count');
     const batchDesignEngineSelect = document.getElementById('speaker-batch-design-engine');
+    const batchSizeInput = document.getElementById('speaker-batch-size');
     const updateBatchGeminiControls = () => {
         const cloud = batchDesignEngineSelect?.value === 'gemini';
         const options = document.getElementById('speaker-batch-gemini-options');
@@ -4318,6 +5038,8 @@ function setupEventListeners() {
         const model = document.getElementById('speaker-batch-gemini-model');
         if (model) model.disabled = !cloud;
         const count = document.getElementById('speaker-batch-candidate-count');
+        const qwenOptions = document.getElementById('speaker-batch-qwen-options');
+        if (qwenOptions) qwenOptions.hidden = batchDesignEngineSelect?.value !== 'qwen3';
         if (count) { count.max = cloud ? '4' : '10'; count.value = String(Math.max(1, Math.min(Number(count.value) || 1, cloud ? 4 : 10))); }
     };
     batchDesignEngineSelect?.addEventListener('change', updateBatchGeminiControls);
@@ -4620,6 +5342,7 @@ function setupEventListeners() {
                 if (batchStatus) batchStatus.textContent = `A saved casting batch is ready to resume. ${next} of ${speakers.length} speakers are already complete.`;
                 if (batchPrefixInput) batchPrefixInput.value = bulkVoiceGenerationState.prefix || '';
                 if (batchCandidateCountInput) batchCandidateCountInput.value = String(bulkVoiceGenerationState.candidate_count || 1);
+                if (batchSizeInput) batchSizeInput.value = String(bulkVoiceGenerationState.batch_size || 1);
                 if (batchDesignEngineSelect) batchDesignEngineSelect.value = normalizeVoiceDesignEngine(bulkVoiceGenerationState.design_engine);
                 const geminiModel = document.getElementById('speaker-batch-gemini-model');
                 if (geminiModel) geminiModel.value = bulkVoiceGenerationState.gemini_model || 'gemini_tts';
@@ -4643,7 +5366,11 @@ function setupEventListeners() {
                 batchModalCancel.disabled = true;
                 batchModalCancel.textContent = 'Pausing...';
             }
-            if (batchStatus) batchStatus.textContent = 'Pause requested. The current speaker will finish before this batch stops.';
+            if (batchStatus) {
+                batchStatus.textContent = bulkVoiceGenerationState?.batch_size > 1
+                    ? 'Pause requested. The current group will finish, then the checkpoint will be saved.'
+                    : 'Pause requested. The current speaker will finish, then the checkpoint will be saved.';
+            }
             return;
         }
         batchModalOverlay?.classList.add('hidden');
@@ -4660,18 +5387,7 @@ function setupEventListeners() {
     if (batchModalClose) {
         batchModalClose.addEventListener('click', closeBatchModal);
     }
-    if (batchModalCancel) {
-        batchModalCancel.addEventListener('click', () => {
-            if (!batchGenerationInFlight) {
-                closeBatchModal();
-                return;
-            }
-            batchPauseRequested = true;
-            batchModalCancel.disabled = true;
-            batchModalCancel.textContent = 'Pausing...';
-            if (batchStatus) batchStatus.textContent = 'Pause requested. The current speaker will finish, then the checkpoint will be saved.';
-        });
-    }
+    batchModalCancel?.addEventListener('click', closeBatchModal);
     if (batchStartOver) {
         batchStartOver.addEventListener('click', async () => {
             bulkVoiceGenerationState = null;
@@ -4700,12 +5416,13 @@ function setupEventListeners() {
                     Math.min(Number.parseInt(resumeRequested ? bulkVoiceGenerationState.candidate_count : batchCandidateCountInput?.value, 10) || 1, batchDesignEngine === 'gemini' ? 4 : 10)
                 );
                 if (batchCandidateCountInput) batchCandidateCountInput.value = String(batchCandidateCount);
+                const batchSize = batchDesignEngine === 'qwen3' ? Number(batchSizeInput?.value || 1) : 1;
                 const includeReady = resumeRequested ? bulkVoiceGenerationState.include_ready === true : batchIncludeReady?.checked === true;
                 const remaining = (currentStats?.speakers || []).slice(resumeRequested ? bulkVoiceGenerationState.next_index || 0 : 0);
                 const eligible = getPreparationSpeakers(remaining, includeReady);
                 if (eligible.length) {
                     if (batchDesignEngine === 'gemini' && !window.confirm(`Prepare Gemini hosted voices for ${eligible.length} speakers? Up to ${batchCandidateCount} candidates per speaker may be billed by Google. Ready speakers are ${includeReady ? 'included' : 'skipped'}. Pending auditions are kept without new requests.\n\nKeep this page open while generation runs. Pause stops after the current speaker. Select voices afterward in the Cast list.`)) return;
-                    await requireVoiceDesignBackend(batchDesignEngine);
+                    await requireVoiceDesignBackend(batchDesignEngine, batchSize > 1 ? 4 : undefined);
                 }
                 const batchResult = await runBatchVoiceGeneration(batchPrefixInput?.value || '', batchStatus, {
                     container: batchProgress,
@@ -4718,6 +5435,7 @@ function setupEventListeners() {
                     resume: resumeRequested,
                     shouldPause: () => batchPauseRequested,
                     designEngine: batchDesignEngine,
+                    batchSize,
                     includeReady
                 });
                 if (batchResult?.paused) {
@@ -4999,6 +5717,7 @@ function setupEventListeners() {
                 } else if (projectStatus) {
                     projectStatus.textContent = `Saved ${name}`;
                 }
+                window.TTSStoryWorkspace?.changed();
             } catch (error) {
                 showNotification(error.message || 'Unable to save the project.', 'warning');
             }
@@ -5034,6 +5753,7 @@ function setupEventListeners() {
             if (action === 'delete' && projectId) {
                 try {
                     await deleteProject(projectId);
+                    window.TTSStoryWorkspace?.changed();
                 } catch (error) {
                     showNotification(error.message || 'Unable to delete the project.', 'warning');
                 }
@@ -5155,6 +5875,7 @@ const engineDisplayNames = {
     'azure_speech': 'Microsoft Azure Speech · Cloud',
     'edge_tts': 'Microsoft Edge TTS · Experimental Cloud',
     'elevenlabs': 'ElevenLabs · Cloud',
+    'fish_audio': 'Fish Audio (Cloud)',
     'openai_tts': 'OpenAI-compatible TTS · Cloud',
     'gemini_tts': 'Gemini 3.8 Flash TTS · Cloud',
     'gemini_tts_lite': 'Gemini 3.8 Flash-Lite TTS · Cloud',
@@ -5226,15 +5947,16 @@ async function loadHealthStatus() {
 // Analyze text
 async function analyzeText(options = {}) {
     _updateTagErrorBanner();
-    const { auto = false } = options;
-    if (auto && analyzeInFlight) {
+    const { auto = false, replace = false } = options;
+    if (auto && analyzeInFlight && !replace) {
         analyzeRerunRequested = true;
         return false;
     }
-    const text = document.getElementById('input-text').value;
+    const input = document.getElementById('input-text');
+    const text = input.value;
     
     if (!text.trim()) {
-        alert('Please enter some text first');
+        if (!auto) alert('Please enter some text first');
         return false;
     }
     
@@ -5244,6 +5966,8 @@ async function analyzeText(options = {}) {
     
     analyzeInFlight = true;
     analyzeRerunRequested = false;
+    const requestId = ++analyzeRequestId;
+    const projectId = activeProjectId;
     try {
         const enabledHeadings = getEnabledSectionHeadings();
         const payload = { text, section_headings: enabledHeadings };
@@ -5260,6 +5984,7 @@ async function analyzeText(options = {}) {
         });
         
         const data = await response.json();
+        if (requestId !== analyzeRequestId || activeProjectId !== projectId || input.value !== text) return false;
         
         if (data.success) {
             currentStats = data.statistics;
@@ -5282,11 +6007,11 @@ async function analyzeText(options = {}) {
         return false;
     }
     finally {
-        const shouldRerun = analyzeRerunRequested;
-        analyzeRerunRequested = false;
-        analyzeInFlight = false;
-        if (shouldRerun) {
-            analyzeText({ auto: true });
+        if (requestId === analyzeRequestId) {
+            const shouldRerun = analyzeRerunRequested;
+            analyzeRerunRequested = false;
+            analyzeInFlight = false;
+            if (shouldRerun && !pendingProjectLoad) analyzeText({ auto: true });
         }
     }
 }
@@ -5377,8 +6102,8 @@ function buildLocalVoiceDesignPrompt(speaker, voiceType, suppliedPrompt = '') {
     return `${prompt}.`;
 }
 
-function setSpeakerProfiles(profiles) {
-    Object.keys(speakerProfiles).forEach(key => delete speakerProfiles[key]);
+function setSpeakerProfiles(profiles, {replace = true} = {}) {
+    if (replace) Object.keys(speakerProfiles).forEach(key => delete speakerProfiles[key]);
     if (!profiles) return;
     Object.entries(profiles).forEach(([key, profile]) => {
         const normalized = normalizeSpeakerKey(key || profile?.name || '');
@@ -5551,7 +6276,7 @@ async function parseVoiceDesignApiResponse(response, operation = 'complete the v
     return data;
 }
 
-async function requireVoiceDesignBackend(engine = 'qwen3') {
+async function requireVoiceDesignBackend(engine = 'qwen3', qwenMinimumVersion = 3) {
     const normalizedEngine = normalizeVoiceDesignEngine(engine);
     if (normalizedEngine === 'gemini') {
         const data = await window.loadGeminiTtsCatalog(true);
@@ -5575,7 +6300,7 @@ async function requireVoiceDesignBackend(engine = 'qwen3') {
     const apiVersion = normalizedEngine === 'breeze'
         ? Number(data.breeze_voice_design_api_version || 0)
         : Number(data.qwen3_voice_design_api_version || 0);
-    const minimumVersion = normalizedEngine === 'breeze' ? 1 : 2;
+    const minimumVersion = normalizedEngine === 'breeze' ? 1 : qwenMinimumVersion;
     if (apiVersion < minimumVersion) {
         const restartError = new Error('The browser has newer voice-design controls than the running backend. Close TTS-Story completely, restart it, and try again.');
         restartError.code = 'VOICE_DESIGN_BACKEND_RESTART_REQUIRED';
@@ -5674,7 +6399,7 @@ async function generateSpeakerVoicePrompt(speaker) {
     const voice = profile?.voice || '';
     const instruct = profile?.voice_design_prompt || voice || '';
     const shortDescription = voice || '';
-    const sampleText = buildCharacterPreviewText(speaker, profile || {});
+    const sampleText = buildCharacterPreviewText();
     if (!shortDescription) {
         showNotification('Add a voice type before generating a voice.', 'warning');
         return;
@@ -5686,7 +6411,7 @@ async function generateSpeakerVoicePrompt(speaker) {
     const payload = {
         name: speaker,
         gender: parseGenderFromSpeakerName(speaker),
-        language: 'English',
+        language: 'Russian',
         description: shortDescription,
         text: sampleText,
         instruct
@@ -5908,7 +6633,7 @@ function renderSpeakerProfileSummary(speaker) {
     const voice = profile?.voice || '';
     const voiceDesignPrompt = profile?.voice_design_prompt || '';
     const voiceDesignEngine = normalizeVoiceDesignEngine(profile?.voice_design_engine);
-    const previewText = profile?.voice_preview_text || buildCharacterPreviewText(speaker, profile || {});
+    const previewText = buildCharacterPreviewText(voiceDesignEngine);
     const candidateCount = Math.max(1, Math.min(Number.parseInt(profile?.voice_candidate_count, 10) || 1, 10));
     const selectedVoiceName = profile?.selected_voice_name || '';
     const selectedVoicePath = profile?.selected_voice_path || '';
@@ -6209,19 +6934,38 @@ function applySpeakerRename(stats, oldName, newName) {
         stats.speaker_emotions[newName] = stats.speaker_emotions[oldName];
         delete stats.speaker_emotions[oldName];
     }
-    if (speakerReadyState[oldName]) {
-        speakerReadyState[newName] = speakerReadyState[oldName];
-        delete speakerReadyState[oldName];
+    for (const state of [speakerReadyState, voiceFxState, azureVoiceOptionState]) {
+        if (!Object.hasOwn(state, oldName)) continue;
+        if (!Object.hasOwn(state, newName)) state[newName] = state[oldName];
+        delete state[oldName];
     }
     if (turboSelectionState[oldName] && !turboSelectionState[newName]) {
         turboSelectionState[newName] = turboSelectionState[oldName];
     }
     delete turboSelectionState[oldName];
+    if (fishVoicePreferences.has(oldName)) {
+        if (!fishVoicePreferences.has(newName)) fishVoicePreferences.set(newName, fishVoicePreferences.get(oldName));
+        fishVoicePreferences.delete(oldName);
+    }
+    if (projectRoleTags.has(oldName) && castRoleTag(newName)) {
+        rememberProjectRoleVoices();
+        projectRoleTags.delete(oldName);
+        projectRoleTags.add(newName);
+        projectRoleVoices.set(newName, {...projectRoleVoices.get(oldName), ...projectRoleVoices.get(newName)});
+        projectRoleVoices.delete(oldName);
+    }
+    for (const cast of fishPreviousCasts.values()) {
+        for (const choices of [cast.voices, cast.localVoices, cast.localLanguages]) {
+            if (!choices || !Object.hasOwn(choices, oldName)) continue;
+            if (!Object.hasOwn(choices, newName)) choices[newName] = choices[oldName];
+            delete choices[oldName];
+        }
+    }
     const oldKey = normalizeSpeakerKey(oldName);
     const newKey = normalizeSpeakerKey(newName);
     if (speakerProfiles[oldKey]) {
         speakerProfiles[newKey] = { ...speakerProfiles[oldKey], name: newName };
-        delete speakerProfiles[oldKey];
+        if (oldKey !== newKey) delete speakerProfiles[oldKey];
     }
     renderSpeakerProfileSummary(newName);
 }
@@ -6465,7 +7209,188 @@ function collectPerSpeakerControlValues(selector) {
     }, {});
 }
 
+function castRoleTag(name) {
+    const tag = String(name || '').trim().toLowerCase();
+    return /^[a-z0-9_-]+$/.test(tag) && !Object.hasOwn(Object.prototype, tag)
+        && !['default', 'direction', 'emotion'].includes(tag) ? tag : '';
+}
+
+function castTagsInText(text) {
+    const opening = new Set();
+    const roles = new Set();
+    for (const [, slash, name] of String(text || '').matchAll(/\[(\/?)([a-z0-9_-]+)\]/gi)) {
+        const tag = castRoleTag(name);
+        if (!tag) continue;
+        if (!slash) opening.add(tag);
+        else if (opening.delete(tag)) roles.add(tag);
+    }
+    return roles;
+}
+
+function getProjectRoleContext(text) {
+    const roles = [...new Set([...projectRoleTags, ...castTagsInText(text)])];
+    const descriptions = Object.fromEntries(roles.flatMap(role => {
+        const description = speakerProfiles[normalizeSpeakerKey(role)]?.description?.trim();
+        return description ? [[role, description]] : [];
+    }));
+    return {roles, descriptions};
+}
+
+function getCastTransferRoles(project) {
+    const textTags = castTagsInText(project.text);
+    const roleTags = Array.isArray(project.role_tags) ? project.role_tags.map(castRoleTag).filter(Boolean) : [];
+    const roles = new Map([...new Set([...textTags, ...roleTags])].map(tag => [
+        tag, {voices: {}, inManuscript: textTags.has(tag)}
+    ]));
+    const maps = {
+        profile: project.speaker_profiles,
+        assignment: project.assignments,
+        fish: project.fish_audio_voices,
+        reference: project.turbo_selections,
+        fx: project.fx_state,
+        azure: project.azure_voice_options,
+        ready: project.ready_state,
+        voices: project.role_voices
+    };
+    for (const [field, values] of Object.entries(maps)) {
+        for (const [key, value] of Object.entries(values || {})) {
+            const tag = castRoleTag(field === 'profile' ? value?.name : key);
+            if (roles.has(tag)) roles.get(tag)[field] = value;
+        }
+    }
+    for (const [tag, role] of roles) {
+        const legacyProfile = project.speaker_profiles?.[normalizeSpeakerKey(tag)];
+        if (!role.profile && legacyProfile && !legacyProfile.name) {
+            role.profile = legacyProfile;
+        }
+    }
+
+    const engine = window.localAIEngineChoice(project.engine || '').engine;
+    for (const [tag, role] of roles) {
+        const assignment = role.assignment || {};
+        role.reference = role.reference?.reference || assignment.audio_prompt_path || role.profile?.selected_voice_path || '';
+        if (engine === 'fish_audio' && !role.fish) {
+            if (role.reference && (assignment.extra?.fish_audio_source === 'sample' || !assignment.voice)) {
+                role.fish = {source: 'sample'};
+            } else if (assignment.voice) {
+                role.fish = {source: 'id', id: assignment.voice};
+            }
+        }
+        const voices = {...role.voices};
+        for (const [name, cast] of Object.entries(project.fish_audio_other_casts || {})) {
+            const voice = cast?.localVoices?.[tag] || cast?.voices?.[tag];
+            if (voice && !Object.hasOwn(voices, name)) {
+                voices[name] = {voice, language: cast?.localLanguages?.[tag] || ''};
+            }
+        }
+        if (engine && engine !== 'fish_audio' && !Object.hasOwn(voices, engine)) {
+            const language = project.qwen_inline_languages?.[tag] || (engine === 'localai_tts' ? assignment.lang_code : '');
+            const instruct = project.qwen_inline_instructs?.[tag];
+            if (assignment.voice || language || instruct) voices[engine] = {voice: assignment.voice || '', language, instruct};
+        }
+        role.voices = voices;
+        if (engine === 'azure_speech' && !role.azure) role.azure = assignment.extra;
+    }
+    return roles;
+}
+
+function importProjectRoles(roles, tags) {
+    rememberProjectRoleVoices();
+    const imported = new Set(tags);
+    for (const tag of imported) {
+        const role = roles.get(tag);
+        projectRoleTags.add(tag);
+        if (role.profile) {
+            setSpeakerProfiles({
+                [tag]: {...structuredClone(role.profile), name: tag, gemini_voice_audition: null}
+            }, {replace: false});
+        }
+        if (role.fish) fishVoicePreferences.set(tag, structuredClone(role.fish));
+        if (role.reference) turboSelectionState[tag] = role.reference;
+        if (role.fx) voiceFxState[tag] = structuredClone(role.fx);
+        if (role.azure) azureVoiceOptionState[tag] = structuredClone(role.azure);
+        if (role.profile || role.ready !== undefined) speakerReadyState[tag] = role.ready === true;
+        const voices = projectRoleVoices.get(tag);
+        projectRoleVoices.set(tag, {...voices, ...structuredClone(role.voices)});
+    }
+    const engine = getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro';
+    const rows = getAssignmentRows().filter(row => imported.has(castRoleTag(row.dataset.speaker)));
+    for (const row of rows) {
+        const tag = castRoleTag(row.dataset.speaker);
+        if (roles.get(tag).reference) {
+            setReferenceSelectValue(row.querySelector('.reference-select'), turboSelectionState[tag]);
+            updateInlineSampleButtonState(row);
+        }
+        if (roles.get(tag).fx) renderFxPanel(row.querySelector('.voice-fx-inline'), tag, {showHeader: false});
+        restoreProjectRoleControls(row, engine);
+    }
+    updateAssignmentModes(engine, rows);
+    projectRosterChanged();
+}
+
+function projectRosterChanged() {
+    window.studioProjectStatus?.markCastDirty?.();
+    if (typeof castViewRender === 'function') castViewRender();
+}
+
+function dropReassignedProjectRoles(speakers, text) {
+    const pending = [...new Set(speakers)].filter(tag => projectRoleTags.has(tag));
+    if (!pending.length) return;
+    const remaining = castTagsInText(text);
+    const replaced = pending.filter(tag => !remaining.has(tag));
+    if (!replaced.length) return;
+    replaced.forEach(tag => projectRoleTags.delete(tag));
+    projectRosterChanged();
+}
+
+function rememberProjectRoleVoices(engine = getSelectedJobEngine()) {
+    if (!engine || engine === 'fish_audio' || pendingProjectLoad || !projectRoleTags.size) return;
+    for (const row of getAssignmentRows()) {
+        const role = castRoleTag(row.dataset.speaker);
+        if (!projectRoleTags.has(role)) continue;
+        const settings = projectRoleVoices.get(role) || {};
+        const existing = Object.hasOwn(settings, engine) ? settings[engine] : {};
+        const select = row.querySelector('.voice-select');
+        const local = isLocalAITtsEngine(engine);
+        const voice = local
+            ? row.querySelector('.localai-voice-input')?.value || ''
+            : select?.value || (existing.voice && !Array.from(select?.options || []).some(option =>
+                option.value === existing.voice) ? existing.voice : '');
+        projectRoleVoices.set(role, {...settings, [engine]: {
+            voice,
+            language: local ? row.querySelector('.localai-language-input')?.value || ''
+                : row.querySelector('.qwen3-language-select')?.value || '',
+            instruct: row.querySelector('.qwen3-instruct-input')?.value || ''
+        }});
+    }
+}
+
+function restoreProjectRoleControls(row, engine = getSelectedJobEngine()) {
+    const settings = projectRoleVoices.get(castRoleTag(row.dataset.speaker));
+    if (!settings || !Object.hasOwn(settings, engine)) return;
+    const {voice, language, instruct} = settings[engine] || {};
+    const select = row.querySelector('.voice-select');
+    if (select && voice) {
+        if (window.isGeminiTtsEngine?.(engine)) window.ensureGeminiVoiceOption?.(select, voice);
+        if (engine === 'breeze_api') window.ensureBreezeVoiceOption?.(select, voice);
+        restoreSelectValue(select, voice);
+    }
+    if (isLocalAITtsEngine(engine)) {
+        const localVoice = row.querySelector('.localai-voice-input');
+        const localLanguage = row.querySelector('.localai-language-input');
+        if (localVoice) localVoice.value = voice || '';
+        if (localLanguage) localLanguage.value = language || '';
+    }
+    if (isQwenEngine(engine)) {
+        restoreSelectValue(row.querySelector('.qwen3-language-select'), language);
+        const control = row.querySelector('.qwen3-instruct-input');
+        if (control) control.value = instruct || '';
+    }
+    updateGeminiSelectedVoicePreview(row);
+}
+
 function getProjectState() {
+    rememberProjectRoleVoices();
     return {
         project_schema_version: 2,
         id: Date.now(),
@@ -6491,9 +7416,12 @@ function getProjectState() {
         gemini_preset: document.getElementById('gemini-preset-select')?.value || '',
         bulk_voice_prefix: document.getElementById('speaker-batch-prefix')?.value || '',
         bulk_voice_candidate_count: Math.max(1, Math.min(Number.parseInt(document.getElementById('speaker-batch-candidate-count')?.value, 10) || 1, 10)),
+        bulk_voice_batch_size: Number(document.getElementById('speaker-batch-size')?.value || 4),
         bulk_voice_design_engine: normalizeVoiceDesignEngine(document.getElementById('speaker-batch-design-engine')?.value),
         assignments: getVoiceAssignments(),
         turbo_selections: buildTurboSelectionMap(),
+        fish_audio_voices: Object.fromEntries(fishVoicePreferences),
+        fish_audio_other_casts: Object.fromEntries(fishPreviousCasts),
         qwen_inline_languages: collectPerSpeakerControlValues('.qwen3-language-select'),
         qwen_inline_instructs: collectPerSpeakerControlValues('.qwen3-instruct-input'),
         word_replacements: getAltWordRegistry().filter(entry => entry.original && entry.replacement),
@@ -6501,6 +7429,8 @@ function getProjectState() {
         azure_voice_options: JSON.parse(JSON.stringify(azureVoiceOptionState || {})),
         ready_state: JSON.parse(JSON.stringify(speakerReadyState || {})),
         speaker_profiles: JSON.parse(JSON.stringify(speakerProfiles || {})),
+        role_tags: [...projectRoleTags],
+        role_voices: Object.fromEntries(projectRoleVoices),
         voice_design_candidate_groups: serializeVoiceDesignCandidateGroups(),
         bulk_voice_generation_state: bulkVoiceGenerationState
             ? JSON.parse(JSON.stringify(bulkVoiceGenerationState))
@@ -6571,9 +7501,25 @@ function closeProjectModal() {
     if (modal) modal.classList.add('hidden');
 }
 
-async function applyProjectState(project) {
+async function applyProjectState(project, { workspaceRecovery = false } = {}) {
     if (!project) return;
     pendingProjectLoad = project;
+    analyzeRequestId += 1;
+    analyzeInFlight = false;
+    analyzeRerunRequested = false;
+    lastAnalyzedText = '';
+    hideAnalysis();
+    document.getElementById('inline-voice-assignment-list')?.replaceChildren();
+    projectRoleTags.clear();
+    if (Array.isArray(project.role_tags)) {
+        project.role_tags.map(castRoleTag).filter(Boolean).forEach(tag => projectRoleTags.add(tag));
+    }
+    projectRoleVoices.clear();
+    for (const [tag, voices] of Object.entries(project.role_voices || {})) {
+        if (projectRoleTags.has(tag) && voices && typeof voices === 'object') {
+            projectRoleVoices.set(tag, structuredClone(voices));
+        }
+    }
     activeProjectId = project.id || null;
     setCurrentProjectLabel(project.name);
     const input = document.getElementById('input-text');
@@ -6647,6 +7593,11 @@ async function applyProjectState(project) {
     if (batchCandidateCount) {
         batchCandidateCount.value = String(Math.max(1, Math.min(Number.parseInt(project.bulk_voice_candidate_count, 10) || 1, 10)));
     }
+    const batchSizeInput = document.getElementById('speaker-batch-size');
+    if (batchSizeInput) {
+        const batchSize = Number(project.bulk_voice_batch_size);
+        batchSizeInput.value = String([1, 2, 4].includes(batchSize) ? batchSize : 4);
+    }
     const batchPrefix = document.getElementById('speaker-batch-prefix');
     if (batchPrefix) batchPrefix.value = project.bulk_voice_prefix || '';
     const batchDesignEngine = document.getElementById('speaker-batch-design-engine');
@@ -6666,17 +7617,33 @@ async function applyProjectState(project) {
         ? JSON.parse(JSON.stringify(project.bulk_voice_generation_state))
         : null;
 
-    await analyzeText({ auto: true });
+    await analyzeText({ auto: true, replace: true });
     pendingProjectLoad = project;
     applyProjectAssignments(project);
     pendingProjectLoad = null;
     window.studioProjectStatus?.markLoaded?.(project.saved_at);
-    showNotification('Project loaded.', 'success');
+    if (!workspaceRecovery) showNotification('Project loaded.', 'success');
+    await _checkAndShowPrepResume();
+    if (!workspaceRecovery) window.TTSStoryWorkspace?.changed();
 }
 
 function applyProjectAssignments(project) {
     if (!project) return;
     const assignments = project.assignments || {};
+    const fishAudio = project.engine === 'fish_audio';
+    fishVoicePreferences.clear();
+    for (const [speaker, preference] of Object.entries(project.fish_audio_voices || {})) {
+        if (preference && typeof preference === 'object') fishVoicePreferences.set(speaker, preference);
+    }
+    if (fishAudio && !project.fish_audio_voices) {
+        for (const [speaker, assignment] of Object.entries(assignments)) {
+            if (assignment?.voice) fishVoicePreferences.set(speaker, {source: 'id', id: assignment.voice});
+        }
+    }
+    fishPreviousCasts.clear();
+    for (const [engine, cast] of Object.entries(project.fish_audio_other_casts || {})) {
+        if (cast && typeof cast === 'object') fishPreviousCasts.set(engine, cast);
+    }
     const turboSelections = project.turbo_selections || {};
     const qwenLangs = project.qwen_inline_languages || {};
     const qwenInstructs = project.qwen_inline_instructs || {};
@@ -6713,15 +7680,15 @@ function applyProjectAssignments(project) {
         const qwenInstruct = row.querySelector('.qwen3-instruct-input');
         const localAIVoice = row.querySelector('.localai-voice-input');
         const localAILanguage = row.querySelector('.localai-language-input');
-        if (voiceSelect && assignments[speaker]?.voice) {
+        if (!fishAudio && voiceSelect && assignments[speaker]?.voice) {
             if (window.isGeminiTtsEngine?.(project.engine)) window.ensureGeminiVoiceOption?.(voiceSelect, assignments[speaker].voice);
             if (project.engine === 'breeze_api') window.ensureBreezeVoiceOption?.(voiceSelect, assignments[speaker].voice);
             voiceSelect.value = assignments[speaker].voice;
         }
-        if (localAIVoice) {
+        if (localAIVoice && !fishAudio) {
             localAIVoice.value = assignments[speaker]?.voice || '';
         }
-        if (localAILanguage) {
+        if (localAILanguage && !fishAudio) {
             localAILanguage.value = assignments[speaker]?.lang_code || '';
         }
         if (isAzureSpeechEngine(project.engine) && assignments[speaker]?.extra) {
@@ -6738,9 +7705,11 @@ function applyProjectAssignments(project) {
         if (qwenInstruct && typeof qwenInstructs[speaker] === 'string') {
             qwenInstruct.value = qwenInstructs[speaker];
         }
+        restoreProjectRoleControls(row, window.localAIEngineChoice(project.engine || '').engine);
         updateInlineSampleButtonState(row, { stopPlayback: true });
         updateGeminiSelectedVoicePreview(row);
     });
+    if (fishAudio) updateAssignmentModes('fish_audio');
     if (typeof castViewRender === 'function') castViewRender();
 }
 
@@ -6868,9 +7837,10 @@ function displayStatistics(stats) {
 
 // Display inline voice assignments in Generate tab
 function displayInlineVoiceAssignments(speakers, speakerEmotions = {}) {
+    rememberProjectRoleVoices();
     const container = document.getElementById('inline-voice-assignment-list');
     const voiceSelectSnapshot = {};
-    container.querySelectorAll('.voice-assignment-row').forEach(row => {
+    if (!pendingProjectLoad) container.querySelectorAll('.voice-assignment-row').forEach(row => {
         const spk = row.dataset.speaker;
         if (!spk) return;
         const vs = row.querySelector('.voice-select');
@@ -6924,6 +7894,17 @@ function displayInlineVoiceAssignments(speakers, speakerEmotions = {}) {
                         <button type="button" class="btn btn-sm" data-role="gemini-selected-preview" data-label-play="Play" hidden disabled>Play</button>
                         </div>
                         <small class="help-text localai-sample-info" hidden></small>
+                    </div>
+                    <div class="assignment-select" data-role="fish-voice-control" style="display: none;" hidden>
+                        <label>Fish Audio voice source
+                            <select class="fish-voice-source">
+                                <option value="sample">Voice Prompt (inline clone)</option>
+                                <option value="id">Fish Audio Voice ID</option>
+                            </select>
+                        </label>
+                        <label data-role="fish-voice-id-field">Fish Audio Voice ID
+                            <input type="text" class="fish-voice-id" maxlength="128" placeholder="Leave blank to use the provider default">
+                        </label>
                     </div>
                     <div class="assignment-select turbo-inline-control" data-role="turbo-control">
                         <label>Voice Sample</label>
@@ -7025,6 +8006,14 @@ function displayInlineVoiceAssignments(speakers, speakerEmotions = {}) {
                 updateAzureVoiceControls(row, {});
             }
         });
+        row.querySelector('.fish-voice-source')?.addEventListener('change', event => {
+            fishVoicePreferences.set(speaker, {...fishVoicePreferences.get(speaker), source: event.target.value});
+            updateAssignmentModes('fish_audio', [row]);
+        });
+        row.querySelector('.fish-voice-id')?.addEventListener('input', event => {
+            fishVoicePreferences.set(speaker, {source: 'id', id: event.target.value.trim()});
+            if (typeof castViewRender === 'function') castViewRender();
+        });
         row.querySelector('.localai-sample-filter')?.addEventListener('input', () => populateVoiceSelects());
         row.querySelector('.localai-voice-input')?.addEventListener('input', event => {
             const select = row.querySelector('.voice-select');
@@ -7079,6 +8068,7 @@ function displayInlineVoiceAssignments(speakers, speakerEmotions = {}) {
     }
     populateReferenceSelects();
     updateAssignmentModes(getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro');
+    getAssignmentRows().forEach(row => restoreProjectRoleControls(row));
 }
 
 function updateInlineSampleButtonState(row, options = {}) {
@@ -7180,6 +8170,8 @@ function setCatalogVoicePlaceholder(label = 'Loading voices...') {
 
 function populateVoiceSelects() {
     const engineName = getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro';
+    if (engineName === 'fish_audio') return;
+    const savedChoices = fishPreviousCasts.get(engineName)?.voices;
     const usesReferenceSamples = isPromptEngine(engineName);
     const isAzureSpeech = isAzureSpeechEngine(engineName);
     const isEdgeTts = isEdgeTtsEngine(engineName);
@@ -7215,7 +8207,9 @@ function populateVoiceSelects() {
     const isKitten = isKittenEngine(engineName);
     const selects = document.querySelectorAll('#inline-voice-assignment-list .voice-select, #speaker-edit-modal-body .voice-select');
     selects.forEach(select => {
-        const previousValue = select.value;
+        const speaker = select.dataset?.speaker;
+        const roleVoice = projectRoleVoices.get(castRoleTag(speaker))?.[engineName]?.voice;
+        const previousValue = select.value || roleVoice || savedChoices?.[speaker];
         if (usesReferenceSamples && engineName !== 'breeze_api') {
             // Reference-capable engines (including Breeze and OmniVoice Clone)
             // use the transcript-aware saved sample selector. Never leave a
@@ -7256,6 +8250,7 @@ function populateVoiceSelects() {
             appendVoiceOptions(select, engineName);
         }
         restoreSelectValue(select, previousValue);
+        if (savedChoices && select.value && Object.hasOwn(savedChoices, speaker)) delete savedChoices[speaker];
         if (isLocalAITts) {
             if (select.value.startsWith(TTS_STORY_VOICE_REFERENCE_PREFIX)) {
                 rememberCompatibleVoiceSample(select.dataset.speaker, select.value);
@@ -8034,6 +9029,7 @@ function populateDefaultVoiceSelect() {
     }
 
     const engineName = getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro';
+    if (engineName === 'fish_audio') return;
     const isPocketPreset = isPocketPresetEngine(engineName);
     const isCloudCatalog = isCatalogCloudEngine(engineName);
     if (!isPocketPreset && !isCloudCatalog && !window.availableVoices) {
@@ -8050,7 +9046,7 @@ function populateDefaultVoiceSelect() {
             : (isElevenLabsEngine(engineName) ? runtimeSettings?.elevenlabs_default_voice
                 : (isOpenAITtsEngine(engineName) ? runtimeSettings?.openai_tts_default_voice
                     : (isLocalAITtsEngine(engineName) ? runtimeSettings?.localai_tts_default_voice : ''))));
-    const previousValue = select.value;
+    const previousValue = select.value || fishPreviousCasts.get(engineName)?.defaultVoice;
     select.innerHTML = '<option value="">Select Default Voice...</option>';
     if (window.isGeminiTtsEngine?.(engineName)) {
         appendProviderVoiceOptions(select, window.geminiTtsVoices || [], 'Google voices');
@@ -8169,7 +9165,7 @@ function appendVoiceOptions(selectElement, engineName) {
 }
 
 function restoreSelectValue(selectElement, previousValue) {
-    if (!previousValue) {
+    if (!selectElement || !previousValue) {
         return;
     }
     const options = Array.from(selectElement.options);
@@ -8271,10 +9267,28 @@ function buildTurboAssignment(speakerKey, referencePath) {
     return Object.keys(assignment).length ? assignment : null;
 }
 
+function fishVoiceAssignment(speaker, row = getAssignmentRows().find(item => item.dataset.speaker === speaker)) {
+    const source = fishVoiceSource(speaker, row);
+    if (source === 'sample') {
+        const reference = row?.querySelector('.reference-select')?.value || turboSelectionState[speaker]
+            || getGlobalReferenceSelection();
+        const assignment = buildTurboAssignment(speaker, reference) || {};
+        assignment.extra = {...assignment.extra, fish_audio_source: 'sample'};
+        return assignment;
+    }
+    const id = fishVoicePreferences.get(speaker)?.id || '';
+    return {...buildTurboAssignment(speaker, ''), voice: id, extra: {fish_audio_source: 'id'}};
+}
+
 function getVoiceAssignments() {
     const assignments = {};
     const selects = document.querySelectorAll('#inline-voice-assignment-list .voice-select, #speaker-edit-modal-body .voice-select');
     const engineName = getSelectedJobEngine() || runtimeSettings?.tts_engine || 'kokoro';
+    if (engineName === 'fish_audio') {
+        const rows = getAssignmentRows();
+        const targets = rows.length ? rows.map(row => row.dataset.speaker) : ['default'];
+        return Object.fromEntries(targets.map(speaker => [speaker, fishVoiceAssignment(speaker)]));
+    }
     if (window.isGeminiTtsEngine?.(engineName)) {
         getAssignmentRows().forEach(row => {
             const speaker = row.dataset.speaker;

@@ -409,6 +409,13 @@ async function exportVoicesBatch(voiceIds) {
 function setupQwenVoiceCreation() {
     const generateBtn = document.getElementById('qwen-voice-generate-btn');
     const saveBtn = document.getElementById('qwen-voice-save-btn');
+    const languageSelect = document.getElementById('qwen-voice-language');
+    languageSelect?.addEventListener('change', () => {
+        if (getActiveVoiceCreationDesignEngine() === 'qwen3') {
+            languageSelect.dataset.qwenLanguage = languageSelect.value;
+        }
+        updateVoiceCreationSample(languageSelect.value);
+    });
     if (generateBtn) {
         generateBtn.addEventListener('click', generateQwenVoicePreview);
     }
@@ -432,7 +439,7 @@ function setupQwenVoiceCreation() {
             status.textContent = '';
         }
         window.refreshQwenVoiceDesignControls?.();
-        if (available) loadQwenVoiceLanguages(engine);
+        loadQwenVoiceLanguages(engine, available);
     };
     window.addEventListener('qwenVoiceDesignAvailabilityChanged', refreshAvailability);
     window.addEventListener('breezeVoiceDesignAvailabilityChanged', refreshAvailability);
@@ -445,32 +452,53 @@ function getActiveVoiceCreationDesignEngine() {
     return active === 'breeze' ? 'breeze' : 'qwen3';
 }
 
-async function loadQwenVoiceLanguages(engine = getActiveVoiceCreationDesignEngine()) {
+function updateVoiceCreationSample(language) {
+    const input = document.getElementById('qwen-voice-text');
+    if (!input || (input.value.trim() && input.value !== input.dataset.defaultSample)) return;
+    const samples = {
+        russian: VOICE_DESIGN_STANDARD_PREVIEW_TEXT,
+        english: VOICE_DESIGN_ENGLISH_PREVIEW_TEXT,
+    };
+    input.value = samples[language.toLowerCase()] || '';
+    input.dataset.defaultSample = input.value;
+}
+
+async function loadQwenVoiceLanguages(engine, available) {
     const select = document.getElementById('qwen-voice-language');
     if (!select) return;
     if (engine === 'breeze') {
         const previous = select.value;
         select.innerHTML = '<option value="English">English</option><option value="Chinese">Chinese</option>';
         select.value = ['English', 'Chinese'].includes(previous) ? previous : 'English';
+        select.dataset.designEngine = engine;
+        updateVoiceCreationSample(select.value);
         return;
     }
+    if (select.dataset.designEngine !== engine) {
+        select.innerHTML = '<option value="russian">Russian</option><option value="auto">Auto</option>';
+        select.value = select.dataset.qwenLanguage === 'auto' ? 'auto' : 'russian';
+        select.dataset.designEngine = engine;
+    }
+    updateVoiceCreationSample(select.value);
+    if (!available) return;
     try {
         const response = await fetch('/api/qwen3/metadata');
         const data = await response.json();
         if (!data.success) {
             throw new Error(data.error || 'Failed to load Qwen3 metadata');
         }
-        const previous = select.value;
-        select.innerHTML = '<option value="Auto">Auto</option>';
+        if (getActiveVoiceCreationDesignEngine() !== engine) return;
+        const preferred = select.dataset.qwenLanguage || select.value;
+        select.replaceChildren();
         (data.languages || []).forEach(language => {
             const option = document.createElement('option');
             option.value = language;
-            option.textContent = language;
+            option.textContent = language.charAt(0).toUpperCase() + language.slice(1);
             select.appendChild(option);
         });
-        if (previous) {
-            select.value = previous;
-        }
+        select.value = preferred;
+        if (!select.value) select.value = 'russian';
+        updateVoiceCreationSample(select.value);
     } catch (error) {
         console.warn('Unable to load Qwen3 metadata', error);
     }
@@ -556,26 +584,16 @@ async function saveQwenVoicePrompt() {
     const engineConfig = window.getVoiceDesignEngineConfig?.(engine) || {};
     const nameInput = document.getElementById('qwen-voice-name');
     const genderSelect = document.getElementById('qwen-voice-gender');
-    const languageSelect = document.getElementById('qwen-voice-language');
     const descriptionInput = document.getElementById('qwen-voice-description');
-    const textInput = document.getElementById('qwen-voice-text');
-    const instructInput = document.getElementById('qwen-voice-instruct');
     const status = document.getElementById('qwen-voice-status');
     const saveBtn = document.getElementById('qwen-voice-save-btn');
 
     const name = nameInput?.value.trim() || '';
     const gender = genderSelect?.value || null;
-    const language = languageSelect?.value || 'Auto';
     const description = descriptionInput?.value.trim() || '';
-    const text = textInput?.value.trim() || '';
-    const instruct = instructInput?.value.trim() || '';
 
     if (!name) {
         showToast('Add a name before saving the voice prompt.', 'warning');
-        return;
-    }
-    if (!text) {
-        showToast('Sample text is required to save this voice.', 'warning');
         return;
     }
     if (!qwenVoicePreview?.audio_base64) {
@@ -598,13 +616,14 @@ async function saveQwenVoicePrompt() {
             body: JSON.stringify({
                 name,
                 gender,
-                language,
+                language: previewResult.language,
                 description,
-                text,
-                instruct,
+                text: previewResult.preview_text,
+                instruct: previewResult.instruction,
                 audio_base64: qwenVoicePreview.audio_base64,
                 engine,
                 model: previewResult.model,
+                cleanup_applied: previewResult.cleanup_applied,
                 seed: previewResult.seed,
                 sampling_parameters: previewResult.sampling_parameters,
                 wav_sha256: previewResult.wav_sha256,
@@ -2797,7 +2816,6 @@ function setupVoiceCreationEngineToggle() {
             }
             const save = document.getElementById('qwen-voice-save-btn');
             if (save) save.disabled = true;
-            loadQwenVoiceLanguages(engine);
         }
         window.dispatchEvent(new CustomEvent('voiceCreationEngineChanged', { detail: { engine } }));
         window.refreshQwenVoiceDesignControls?.();

@@ -80,9 +80,9 @@ def test_bulk_regeneration_restores_once_and_preserves_speaker_task_state():
     end = source.index("function wireChapterRebuildEvents", start)
     batch_handler = source[start:end]
 
-    assert batch_handler.count("requestLibraryReviewRestore(jobId)") == 1
-    assert "{ skipRestore: true }" in batch_handler
-    assert "if (!queued)" in batch_handler
+    assert batch_handler.count("queueLibraryRegeneration(jobId, { chunks: requests })") == 1
+    assert "buildBulkSpeakerRegenRequests(speaker, chunks, engineOverride, button)" in batch_handler
+    assert "if (!entries?.length) return;" in batch_handler
 
 
 def test_library_watcher_does_not_guess_completion_or_expire_slow_qwen_jobs():
@@ -112,7 +112,7 @@ def test_bulk_regeneration_displays_server_backed_progress_and_eta():
     assert "function pollLibraryBulkRegenStatus" in source
     assert "payload.regen_tasks || {}" in source
     assert "task.started_at && task.completed_at" in source
-    assert "About ${formatLibraryRegenDuration(averageSeconds * remaining)} remaining" in source
+    assert "About ${formatLibraryRegenDuration(averageSeconds * remaining / Math.max(1, counts.running))} remaining" in source
     assert "${counts.completed} updated" in source
     assert "${counts.running} rendering" in source
     assert "${counts.queued} queued" in source
@@ -128,7 +128,8 @@ def test_bulk_regeneration_uses_one_aggregate_watcher_and_cleans_it_up():
     close_end = source.index("function renderChunkReviewModal", close_start)
     close_handler = source[close_start:close_end]
 
-    assert "startLibraryBulkRegenWatcher(jobId, queuedChunkIds)" in batch_handler
+    assert "queueLibraryRegeneration(jobId, { chunks: requests })" in batch_handler
+    assert "startLibraryBulkRegenWatcher(jobId, active.concat(result.chunk_ids))" in source
     assert "startLibraryChunkRegenWatcher(jobId" not in batch_handler
     assert "stopLibraryBulkRegenWatcher()" in close_handler
 

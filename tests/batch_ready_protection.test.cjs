@@ -35,8 +35,51 @@ function setup() {
     load(context, 'function updateSpeakerProfileEntry(', 'function findGeneratedSpeakerProfile(');
     load(context, 'async function fetchSpeakerProfiles(', 'function readLegacyBrowserProjects(');
     load(context, 'async function runBatchVoiceGeneration(', 'function buildBatchVoiceName(');
+    load(context, 'function createQwenBatchPreview(', 'async function generateAndSaveVoiceCandidates(');
     return {context, profiles, requests, notices, checkpoints, processed, fields};
 }
+test('Qwen batches different speakers, saves progress at Pause, and resumes the remainder', async () => {
+    const h = setup();
+    const {context} = h;
+    context.currentStats.speakers = ['ready', 'actor', 'narrator', 'guard', 'guide'];
+    const batches = [], saved = [];
+    context.getVoiceDesignEngineConfig = () => ({label: 'Qwen3', previewUrl: '/preview', taskUrl: id => `/task/${id}`});
+    context.parseVoiceDesignApiResponse = response => response.json();
+    context.fetch = async (url, options) => {
+        if (options.method === 'DELETE') return {};
+        assert.equal(url, '/preview');
+        const {items} = JSON.parse(options.body);
+        batches.push(items.map(item => item.speaker));
+        return {ok: true, json: async () => ({success: true, job_id: String(batches.length)})};
+    };
+    context.pollVoiceDesignTask = async taskId => ({
+        items: batches[Number(taskId) - 1].map(speaker => speaker === 'guard'
+            ? {error: 'Bad preview'} : {instruction: speaker})
+    });
+    context.generateSpeakerVoicePromptBatch = async (speaker, _name, _status, _engine, {batchPreview}) => {
+        try {
+            const result = batchPreview ? await batchPreview.enqueue({speaker}) : {instruction: speaker};
+            assert.equal(result.instruction, speaker);
+            saved.push(speaker);
+            return {success: true, assigned: true};
+        } catch (error) {
+            return {success: false, error: error.message};
+        }
+    };
+    context.refreshChatterboxVoices = async () => {};
+    context.populateReferenceSelects = () => {};
+
+    await context.runBatchVoiceGeneration('', {}, {}, {}, {designEngine: 'qwen3', batchSize: 4, shouldPause: () => true});
+    assert.deepEqual(batches, [['actor', 'narrator', 'guard']]);
+    assert.deepEqual(saved, ['actor', 'narrator']);
+    assert.equal(h.checkpoints.at(-1).next_index, 4);
+    assert.equal(h.checkpoints.at(-1).status, 'paused');
+    assert.deepEqual(h.checkpoints.at(-1).failures, [{speaker: 'guard', error: 'Bad preview'}]);
+    await context.runBatchVoiceGeneration('', {}, {}, {}, {designEngine: 'qwen3', resume: true});
+    assert.deepEqual(saved, ['actor', 'narrator', 'guide']);
+    assert.equal(h.checkpoints.at(-1).status, 'completed');
+    assert.equal(h.checkpoints.at(-1).batch_size, 4);
+});
 test('bulk profiles target unready speakers and preserve approved casting and pending auditions', async () => {
     const h = setup(), before = JSON.stringify(h.profiles.ready), pending = JSON.stringify(h.profiles.actor.gemini_voice_audition);
     await h.context.fetchSpeakerProfiles();

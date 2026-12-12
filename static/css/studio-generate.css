@@ -123,7 +123,7 @@
     background: var(--st-border-control);
 }
 
-/* Joined control: [prompt select | Prep text] */
+/* Joined prep controls */
 #generate-tab .manuscript-prep {
     display: flex;
     flex: none;
@@ -179,6 +179,10 @@
 
 #generate-tab .manuscript-prep-btn:hover {
     background: var(--st-control-2);
+}
+
+#generate-tab .manuscript-prep-btn + .manuscript-prep-btn {
+    border-left: 1px solid var(--st-border-control);
 }
 
 #generate-tab .manuscript-prep-btn[data-icon]::before {
@@ -499,6 +503,23 @@
     min-width: 0;
 }
 
+#generate-tab .prep-diagnostic {
+    margin-top: 6px;
+    color: var(--st-accent-text-soft);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+}
+
+#generate-tab .prep-diagnostic summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#generate-tab .prep-diagnostic > div,
+#generate-tab .prep-diagnostic > button {
+    margin-top: 4px;
+}
+
 /* --------------------------------------------------------------------------
    Manuscript editor: Script view + Raw tags textarea
    -------------------------------------------------------------------------- */
@@ -512,6 +533,7 @@
 }
 
 #generate-tab .manuscript-editor[data-view="script"] #input-text,
+#generate-tab .manuscript-editor[data-view="raw"] .manuscript-script-controls,
 #generate-tab .manuscript-editor[data-view="raw"] .manuscript-script {
     display: none;
 }
@@ -602,10 +624,48 @@
 }
 
 /* Script view */
+#generate-tab .manuscript-script-controls,
+#generate-tab .mv-context-toolbar,
+#generate-tab .mv-context-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding: 10px 24px;
+    color: var(--st-text-muted);
+    font-size: 13px;
+}
+
+#generate-tab .manuscript-script-controls {
+    border-bottom: 1px solid var(--st-border-soft);
+}
+
+#generate-tab #manuscript-bulk-role-form[hidden] {
+    display: none;
+}
+
+#generate-tab .manuscript-script-controls label,
+#generate-tab .mv-context-footer label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin: 0;
+}
+
+#generate-tab .manuscript-script-controls select,
+#generate-tab .mv-context-footer select {
+    width: auto;
+    max-width: min(320px, 52vw);
+    min-width: 0;
+    margin: 0;
+    text-overflow: ellipsis;
+}
+
 #generate-tab .manuscript-script {
     flex: 1;
     min-height: 0;
-    padding: 44px 28px 40px;
+    padding: 28px 28px 40px;
     overflow: auto;
     outline: none;
     overflow-anchor: none;
@@ -626,6 +686,29 @@
     content-visibility: auto;
     contain-intrinsic-size: auto 64px;
     cursor: text;
+}
+
+#generate-tab .mv-row.mv-selectable {
+    /* Fit the checkbox in the regular 24px gap so the text wraps the same way. */
+    grid-template-columns: 96px 18px minmax(0, 1fr);
+    column-gap: 3px;
+}
+
+#generate-tab .mv-passage-checkbox {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: start;
+    margin: 6px 0 0;
+}
+
+#generate-tab .mv-selectable .mv-gutter {
+    grid-column: 1;
+    grid-row: 1;
+}
+
+#generate-tab .mv-selectable .mv-body {
+    grid-column: 3;
+    grid-row: 1;
 }
 
 #generate-tab .mv-gutter {
@@ -665,7 +748,26 @@
     min-width: 0;
 }
 
+#generate-tab .mv-reply {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    text-align: left;
+    user-select: text;
+    cursor: pointer;
+}
+
+#generate-tab .mv-reply:hover,
+#generate-tab .mv-reply[aria-current="true"] {
+    background: var(--st-accent-wash);
+    box-shadow: 0 0 0 6px var(--st-accent-wash);
+}
+
 #generate-tab .mv-prose {
+    display: block;
     margin: 0;
     color: var(--st-text-prose);
     font-family: var(--st-font-prose);
@@ -725,6 +827,7 @@
     flex-direction: column;
     gap: 6px;
     min-width: 0;
+    margin: 0;
 }
 
 #generate-tab .mv-heading-kicker {
@@ -758,6 +861,107 @@
 #generate-tab .mv-pause-note {
     color: var(--st-text-muted);
     font-size: 12px;
+}
+
+#generate-tab .mv-filter-heading {
+    margin: 0 0 24px;
+    font: 400 26px var(--st-font-serif);
+}
+
+#manuscript-context:modal,
+#manuscript-prep-chapters:modal {
+    display: flex;
+    flex-direction: column;
+    width: min(780px, calc(100vw - 24px));
+    max-width: none;
+    height: min(720px, calc(100dvh - 24px));
+    max-height: none;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--st-border-strong);
+    border-radius: 14px;
+    background: var(--st-panel);
+    color: var(--st-text);
+}
+
+#manuscript-prep-chapters:modal {
+    width: min(540px, calc(100vw - 24px));
+    height: min(560px, calc(100dvh - 24px));
+}
+
+#manuscript-prep-search {
+    flex: 1 1 180px;
+    min-width: 0;
+}
+
+#manuscript-prep-list label {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 6px 0;
+    margin: 0;
+    color: var(--st-text);
+    cursor: pointer;
+}
+
+#manuscript-prep-list label[hidden] {
+    display: none;
+}
+
+#manuscript-prep-list input {
+    flex: none;
+    margin: 3px 0 0;
+}
+
+#generate-tab .mv-context-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 16px 24px 0;
+}
+
+#generate-tab .mv-context-header h2 {
+    margin: 0;
+    font: 400 26px var(--st-font-serif);
+    overflow-wrap: anywhere;
+}
+
+#generate-tab .mv-context-scroll {
+    flex: 1;
+    min-height: 0;
+    padding: 24px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border-block: 1px solid var(--st-border-soft);
+}
+
+#generate-tab .mv-context-scroll .mv-row {
+    content-visibility: visible;
+    cursor: auto;
+}
+
+#generate-tab #manuscript-role-status:empty {
+    display: none;
+}
+
+@media (max-width: 600px) {
+    #generate-tab .mv-context-scroll {
+        padding: 16px;
+    }
+
+    #generate-tab .mv-context-scroll .mv-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 4px;
+    }
+
+    #generate-tab .mv-context-scroll .mv-gutter {
+        text-align: left;
+    }
+
+    #generate-tab .mv-context-scroll .mv-gutter:empty {
+        display: none;
+    }
 }
 
 /* Drag & drop overlay (shown by style.css: .text-input-wrapper.drag-over .drop-overlay) */

@@ -22,6 +22,7 @@ _LAZY_EXPORTS = {
     "EdgeTTSEngine": (".edge_tts_engine", "EdgeTTSEngine"),
     "ElevenLabsEngine": (".elevenlabs_engine", "ElevenLabsEngine"),
     "OpenAITTSEngine": (".openai_tts_engine", "OpenAITTSEngine"),
+    "FishAudioEngine": (".fish_audio_engine", "FishAudioEngine"),
     "LocalAITTSEngine": (".localai_tts_engine", "LocalAITTSEngine"),
     "BreezeAPIEngine": (".breeze_api_engine", "BreezeAPIEngine"),
     "Audio8TTSEngine": (".audio8_tts_engine", "Audio8TTSEngine"),

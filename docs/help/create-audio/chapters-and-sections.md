@@ -2,6 +2,8 @@
 
 TTS-Story can detect heading lines and create separate audio files for books, chapters, or other logical sections. Detection is based on enabled heading terms, not on visual formatting from the original document.
 
+In **Generate → Script**, choose a chapter by its heading or use **Role** to find that speaker’s passages across chapters. Open a passage to see the full chapter, step through its passages, or use **Apply role** to reassign the speaker block in the manuscript. Save the project to keep the edit.
+
 ## Prepare clear heading lines
 
 Put each heading on its own line:
@@ -17,6 +19,7 @@ Chapter 2: The Letter
 ```
 
 Leading speaker tags on the same heading line can still be cleaned for the display title, but simple standalone headings are easiest to review and maintain.
+The default heading chips also recognize lines such as `Глава 12`, `Глава IV`, `Часть 2`, `Пролог`, and `Эпилог`. A Markdown heading prefix is optional.
 
 ## Enabled heading terms
 
@@ -59,7 +62,13 @@ Turn on **Separate file per chapter** to request per-section output.
 
 When it is on, **Also build full story** requests a combined story in addition to the separate files. It does not replace them.
 
-If no matching headings are found, TTS-Story falls back to a full-story section rather than inventing chapter boundaries. Review the detection message instead of assuming the switch alone guarantees separate files.
+When a long manuscript has no matching headings, TTS-Story proposes numbered parts of about 3,000 words and prefers sentence boundaries. A shorter manuscript without headings stays in one file.
+
+## Listen while generation runs
+
+Open the job's **Details** in **Queue**. **Ready chapters** lists each finished chapter as soon as its audio is assembled. You can play or download it while the next chapter renders.
+
+To revise a ready chapter, click **Pause**, wait for the job to pause, select the chapter and open **Review chunks**. Select a chunk, edit its text or delivery direction, and click **Regenerate chunk**. The chapter audio is rebuilt with the new chunk. Click **Resume** to continue with the remaining text.
 
 ## Books containing chapters
 

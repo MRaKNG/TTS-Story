@@ -61,6 +61,23 @@ def _matched_lines(text: str, headings: List[str]) -> List[str]:
 
 
 class SectionHeadingPatternTests(unittest.TestCase):
+    def test_russian_headings_inside_a_long_tag_keep_the_voice_and_direction(self):
+        from src.text_processor import TextProcessor
+
+        text = (
+            "[direction]whispering[/direction][narrator]\n"
+            "## Глава I. Рассвет\nМы увидели свет.\n"
+            "Глава администрации вошёл в зал.\n"
+            "Глава вторая. Дорога\nПора идти.[/narrator]"
+        )
+        chapters = split_book_sections(text, ["chapter"])["sections"]
+        self.assertEqual(["Глава I. Рассвет", "Глава вторая. Дорога"], [ch["title"] for ch in chapters])
+        for chapter in chapters:
+            segments = TextProcessor().process_text(chapter["content"])
+            self.assertEqual(1, len(segments))
+            self.assertEqual("narrator", segments[0]["speaker"])
+            self.assertEqual("whispering", segments[0]["delivery_instruction"])
+
     def test_directed_parts_keep_control_blocks_with_their_speaker(self):
         from src.text_processor import TextProcessor
 

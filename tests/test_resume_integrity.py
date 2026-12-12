@@ -65,7 +65,7 @@ def test_two_resumes_preserve_files_order_and_metadata_across_chapters(monkeypat
     monkeypatch.setattr(app_module, "_persist_job_state", lambda *a, **k: None)
     monkeypatch.setattr(app_module, "_create_text_processor_for_engine", lambda *a: SimpleNamespace(
         process_text=lambda text: [{"speaker": "narrator", "chunks": text.split("|")}]))
-    monkeypatch.setattr(app_module, "split_text_into_book_sections", lambda *a: {"sections": sections})
+    monkeypatch.setattr(app_module, "_audio_sections", lambda *a: {"sections": sections})
     monkeypatch.setattr(app_module, "get_tts_engine", lambda *a, **k: Engine())
     def merge(_id, entry, manifest):
         manifests.append(manifest)

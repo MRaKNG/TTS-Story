@@ -31,7 +31,7 @@ import zipfile
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from functools import lru_cache, wraps
 from pathlib import Path
@@ -163,6 +163,10 @@ from src.engines.openai_tts_engine import (
     is_official_openai_tts,
     openai_tts_presets,
 )
+from src.engines.fish_audio_engine import (
+    DEFAULT_FISH_AUDIO_BASE_URL, FISH_AUDIO_DEFAULTS, FISH_OPENROUTER_BASE_URL, FishAudioEngine, FishAudioError,
+    FishAudioLimit, fish_audio_root, validate_fish_audio_model,
+)
 from src.engines.openai_realtime import REALTIME_MODEL
 from src.engines.localai_tts_engine import DEFAULT_LOCALAI_TTS_BASE_URL, LocalAITTSEngine
 from src.engines.breeze_api_engine import BreezeAPIEngine, BreezeAPIError
@@ -279,6 +283,11 @@ MIN_CHATTERBOX_PROMPT_SECONDS = 5.0
 MIN_VOICE_DESIGN_PREVIEW_SECONDS = 10.0
 MIN_VOICE_DESIGN_PREVIEW_WORDS = 40
 MAX_VOICE_DESIGN_PREVIEW_SECONDS = 45.0
+QWEN_VOICE_DESIGN_PREVIEW_TEXT = (
+    "Рано утром город затих, и даже фонари за окном погасли один за другим. Я прислушался: "
+    "откуда доносится этот странный звук? Подожди, кажется, кто-то идёт по лестнице. "
+    "Как хорошо, что ты вернулся! Теперь мы можем спокойно поговорить и решить, что делать дальше, пока улицы ещё пусты."
+)
 MAX_QWEN_VOICE_DESIGN_INSTRUCTION_CHARS = 150
 MAX_BREEZE_VOICE_DESIGN_INSTRUCTION_CHARS = 500
 # Qwen's bundled generation config permits 8,192 codec frames. At 12 Hz that
@@ -287,6 +296,7 @@ MAX_BREEZE_VOICE_DESIGN_INSTRUCTION_CHARS = 500
 # generous 768-frame ceiling prevents one bad seed from occupying the GPU for
 # an hour without truncating a valid preview.
 MAX_VOICE_DESIGN_PREVIEW_TOKENS = 768
+MAX_QWEN_VOICE_DESIGN_BATCH_SIZE = 4
 VOICE_DESIGN_MAX_ATTEMPTS = 2
 VOICE_DESIGN_CUDA_CLEANUP_INTERVAL = 8
 # Qwen's stock 0.9 temperatures are intentionally creative, but VoiceDesign
@@ -368,6 +378,7 @@ DEFAULT_CONFIG = {
     "elevenlabs_similarity_boost": 0.75,
     "elevenlabs_style": 0.0,
     "elevenlabs_use_speaker_boost": True,
+    **FISH_AUDIO_DEFAULTS,
     "openai_tts_api_key": "",
     "openai_tts_base_url": DEFAULT_OPENAI_TTS_BASE_URL,
     "openai_tts_model": DEFAULT_OPENAI_TTS_MODEL,
@@ -487,6 +498,7 @@ DEFAULT_CONFIG = {
     "qwen3_clone_default_prompt": "",
     "qwen3_clone_default_prompt_text": "",
     "qwen3_voice_design_model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+    "qwen3_voice_design_backend": "default",
     "omnivoice_clone_model_id": "k2-fsa/OmniVoice",
     "omnivoice_clone_device": "auto",
     "omnivoice_clone_dtype": "float16",
@@ -573,6 +585,8 @@ SECRET_CONFIG_KEYS = {
     "chatterbox_turbo_replicate_api_token",
     "azure_speech_key",
     "elevenlabs_api_key",
+    "fish_audio_api_key",
+    "fish_audio_openrouter_api_key",
     "openai_tts_api_key",
     "localai_tts_api_key",
     "breeze_api_key",
@@ -1410,8 +1424,16 @@ def _find_book_heading_matches(text: str, section_headings: Optional[Any]) -> Li
     return list(BOOK_HEADING_PATTERN.finditer(text or ""))
 
 
-def _keyword_to_regex(keyword: str) -> str:
+def _keyword_to_regex(keyword: str, localized: bool = True) -> str:
     normalized = keyword.strip()
+    chapter = (
+        r"глава(?=[ \t]*(?:[:№]|\d)|[ \t]+(?:[IVXLCDM]+\b|"
+        r"(?:первая|вторая|третья|четв[её]ртая|пятая|шестая|седьмая|восьмая|девятая|десятая)\b))"
+    )
+    aliases = {
+        "chapter": chapter, "part": r"часть(?=[ \t]*(?:[:№]|\d)|[ \t]+[IVXLCDM]+\b)",
+        "prologue": r"пролог(?![^\W\d_])", "epilogue": r"эпилог(?![^\W\d_])",
+    }
     escaped = re.escape(normalized)
     if not escaped:
         return ""
@@ -1423,7 +1445,8 @@ def _keyword_to_regex(keyword: str) -> str:
     if last_character.isascii() and last_character.isalpha():
         # Do not match prose words such as "particular", but allow compact
         # headings such as "Episode1".
-        return escaped + r"(?![^\W\d_])"
+        base = escaped + r"(?![^\W\d_])"
+        return f"(?:{base}|{aliases[normalized.lower()]})" if localized and normalized.lower() in aliases else base
     if last_character.isascii() and (last_character.isdigit() or last_character == "_"):
         return escaped + r"\b"
     return escaped
@@ -1437,7 +1460,7 @@ def _clean_heading_text(value: Optional[str]) -> str:
     return sanitize_display_title(cleaned)
 
 
-def _build_section_heading_pattern(section_headings: Optional[Any] = None) -> re.Pattern:
+def _build_section_heading_pattern(section_headings: Optional[Any] = None, localized: bool = True) -> re.Pattern:
     keywords = []
     if section_headings is not None:
         for heading in _normalize_custom_headings(section_headings):
@@ -1448,15 +1471,13 @@ def _build_section_heading_pattern(section_headings: Optional[Any] = None) -> re
     # If section_headings is explicitly empty list, use no keywords
     if section_headings is None and not keywords:
         keywords = list(SECTION_HEADING_KEYWORDS)
-    keyword_regex = "|".join(filter(None, (_keyword_to_regex(word) for word in keywords)))
+    keyword_regex = "|".join(filter(None, (_keyword_to_regex(word, localized) for word in keywords)))
     if not keyword_regex:
         # An explicit empty selection means detection is disabled.  Use an
         # impossible expression instead of silently restoring "chapter".
         keyword_regex = r"(?!)"
-    return re.compile(
-        rf'^\s*(?:\[[^\]]+\]\s*)*(({keyword_regex})[^\n\r]*)$',
-        re.IGNORECASE | re.MULTILINE
-    )
+    prefix = r'^[ \t]*(?:\[[^\]\r\n]+\]\s*)*(?:#{1,6}[ \t]+)?' if localized else r'^\s*(?:\[[^\]]+\]\s*)*'
+    return re.compile(rf'{prefix}(({keyword_regex})[^\n\r]*)\r?$', re.IGNORECASE | re.MULTILINE)
 
 # Exceptions
 class JobCancelled(Exception):
@@ -1477,6 +1498,7 @@ cancel_events = {}  # Cancellation events for immediate job aborts
 pause_flags = {}  # Pause flags for jobs
 queue_lock = threading.Lock()  # Lock for thread-safe operations
 _chunks_metadata_locks = defaultdict(threading.Lock)
+_review_audio_locks = defaultdict(threading.Lock)
 worker_thread = None  # Background worker thread
 cloud_job_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cloud-job")
 cloud_job_condition = threading.Condition()
@@ -1490,6 +1512,7 @@ CLOUD_TTS_ENGINES = {
     "edge_tts",
     "elevenlabs",
     "openai_tts",
+    "fish_audio",
 }
 tts_engine_instances: Dict[str, TtsEngineBase] = {}
 engine_config_signatures: Dict[str, str] = {}
@@ -1507,6 +1530,8 @@ voice_transcript_generator = VoiceTranscriptGenerator(device="cpu")
 # Use max_workers=1 to prevent parallel GPU inference which causes contention
 # and "badcase" retry loops with VoxCPM and other GPU-based engines
 chunk_regen_executor = ThreadPoolExecutor(max_workers=1)
+FISH_REVIEW_MAX_PARALLEL = 5
+fish_chunk_regen_executor = ThreadPoolExecutor(max_workers=FISH_REVIEW_MAX_PARALLEL, thread_name_prefix="fish-review")
 chunk_regen_controls = {}
 qwen3_voice_design_model = None
 qwen3_voice_design_signature = None
@@ -1765,6 +1790,10 @@ def _validate_voice_assignments_for_engine(
     default_assignment = normalized_assignments.get("default") or {}
     if not default_assignment and len(normalized_assignments) == 1:
         default_assignment = next(iter(normalized_assignments.values())) or {}
+    try:
+        fish_engine = _create_engine(engine_name, config) if engine_name == "fish_audio" else None
+    except FishAudioError as exc:
+        raise ValueError(str(exc)) from exc
     missing_voices: List[str] = []
     missing_prompts: List[str] = []
 
@@ -1772,6 +1801,12 @@ def _validate_voice_assignments_for_engine(
         assignment = normalized_assignments.get(speaker) or default_assignment or {}
         voice = (assignment.get("voice") or "").strip()
         prompt = (assignment.get("audio_prompt_path") or "").strip()
+
+        if fish_engine:
+            try:
+                fish_engine.validate_voice(assignment)
+            except FishAudioError as exc:
+                raise ValueError(f"{speaker}: {exc}") from exc
 
         if engine_name in GEMINI_TTS_MODELS:
             chosen = voice or config.get('gemini_tts_default_voice') or 'Kore'
@@ -1904,16 +1939,6 @@ def _update_review_post_progress(job_id: str, step_index: int, ratio: float) -> 
         entry["post_process_active"] = True
 
 
-def _update_regen_status(job_id: str, chunk_id: str, **fields):
-    with queue_lock:
-        job_entry = jobs.get(job_id)
-        if not job_entry:
-            return
-        regen_tasks = job_entry.setdefault("regen_tasks", {})
-        task_state = regen_tasks.setdefault(chunk_id, {})
-        task_state.update(fields)
-
-
 def _chunk_delivery_instruction(chunk: Dict[str, Any]) -> str:
     """Read legacy emotion cues without reviving an explicitly cleared cue."""
     value = chunk.get("delivery_instruction")
@@ -1964,8 +1989,13 @@ def _perform_chunk_regeneration(
         relative_file = chunk.get("relative_file")
         speed = config_snapshot.get("speed", 1.0)
         sample_rate = config_snapshot.get("sample_rate")
-        # Allow engine override for cross-engine regeneration
+        # Allow engine override for cross-engine regeneration.
         if engine_override:
+            if engine_override == "fish_audio" and config_snapshot.get("tts_engine") != "fish_audio":
+                current = load_config()
+                config_snapshot.update({key: current[key] for key in FISH_AUDIO_DEFAULTS})
+                if current["fish_audio_provider"] == "openrouter":
+                    config_snapshot.update({key: current[key] for key in FISH_OPENROUTER_SHARED_SETTINGS})
             config_snapshot["tts_engine"] = engine_override
 
     normalized_override = _normalize_voice_payload(voice_override)
@@ -1981,6 +2011,15 @@ def _perform_chunk_regeneration(
         if "speaker_profile" in previous_extra:
             effective_assignment["extra"]["speaker_profile"] = previous_extra["speaker_profile"]
 
+    if _normalize_engine_name(config_snapshot.get("tts_engine")) == "fish_audio" and normalized_override:
+        extra = (effective_assignment or {}).get("extra") or {}
+        if extra.get("fish_audio_source") == "id":
+            effective_assignment.pop("audio_prompt_path", None)
+            extra.pop("prompt_text", None)
+        elif extra.get("fish_audio_source") == "sample":
+            effective_assignment.pop("voice", None)
+            if "prompt_text" not in (normalized_override.get("extra") or {}):
+                extra.pop("prompt_text", None)
     if _normalize_engine_name(config_snapshot.get("tts_engine")) == "localai_tts":
         model = ((effective_assignment or {}).get("extra") or {}).get("localai_tts_model")
         if isinstance(model, str) and model.strip():
@@ -2038,8 +2077,14 @@ def _perform_chunk_regeneration(
         if spoken_parts:
             # Acquire GPU lock to prevent concurrent inference which causes
             # GPU contention and "badcase" retry loops with VoxCPM.
-            with _regeneration_model_lifecycle(engine_name), gpu_inference_lock:
-                engine = get_tts_engine(engine_name, config=config_snapshot)
+            fish_regeneration = engine_name == "fish_audio"
+            with _regeneration_model_lifecycle(engine_name), (nullcontext() if fish_regeneration else gpu_inference_lock):
+                if fish_regeneration:
+                    # A Fish request shares the provider's request gate, not the
+                    # local GPU model cache or the inference lock.
+                    engine = _create_engine(engine_name, config_snapshot)
+                else:
+                    engine = get_tts_engine(engine_name, config=config_snapshot)
                 generated_files = engine.generate_batch(
                     segments=segments,
                     voice_config=voice_config,
@@ -2100,7 +2145,14 @@ def _perform_chunk_regeneration(
             leading_ms=leading_silence_ms,
             trailing_ms=trailing_silence_ms,
         )
-        shutil.move(str(temp_with_silence), str(target_path))
+        from src.library_audio_effects import original_review_audio, write_review_fx
+
+        review_fx = chunk.get("review_fx") or {}
+        if review_fx or original_review_audio(target_path).is_file():
+            duration_seconds = write_review_fx(target_path, review_fx, replacement=temp_with_silence)
+        else:
+            shutil.move(str(temp_with_silence), str(target_path))
+            duration_seconds = None
     finally:
         # Clean up temp directory - retry with longer delays on Windows
         for attempt in range(5):
@@ -2125,6 +2177,8 @@ def _perform_chunk_regeneration(
             if delivery_instruction is not None:
                 chunk["emotion"] = direction or None
             chunk["regenerated_at"] = datetime.now().isoformat()
+            if duration_seconds is not None:
+                chunk["duration_seconds"] = duration_seconds
             chunk["engine"] = engine_name
             if engine_name == "index_tts":
                 chunk["index_tts_emotion_strength"] = config_snapshot.get("index_tts_emotion_strength", 0.6)
@@ -2137,6 +2191,13 @@ def _perform_chunk_regeneration(
                     chunk.pop("voice_label", None)
 
     _persist_chunks_metadata(job_id, job_dir)
+    if job_entry.get("status") in {"paused", "interrupted", "failed"} and chunk:
+        chapter = _read_working_chapters(job_dir).get(str(chunk.get("chapter_index")))
+        if chapter:
+            options = {**config_snapshot, **(job_entry.get("merge_options") or {})}
+            _publish_working_chapter(
+                job_id, job_dir, chapter, _build_review_merger(options), options.get("output_format") or "mp3",
+            )
 
 
 def _persist_chunks_metadata(job_id: str, job_dir: Path):
@@ -2197,70 +2258,159 @@ def _load_chunks_metadata(job_dir: Path) -> List[Dict[str, Any]]:
         return []
 
 
-def _schedule_chunk_regeneration(
-    job_id: str,
-    chunk_id: str,
-    text_to_render: str,
-    voice_payload: Optional[Dict[str, Any]] = None,
-    engine_override: Optional[str] = None,
-    delivery_instruction: Optional[str] = None,
-    emotion_strength: Optional[float] = None,
-):
-    requested_at = datetime.now().isoformat()
-    normalized_voice = _normalize_voice_payload(voice_payload)
-    normalized_engine = _normalize_engine_name(engine_override) if engine_override else None
+def _save_review_regeneration(job_id, job, tasks):
+    if job.get("job_dir"):
+        from src.review_regeneration import append_regeneration_tasks
+
+        append_regeneration_tasks(_job_dir_from_entry(job_id, job), tasks)
+
+
+def _finish_review_regeneration(job_id, job, chunk_id, task, status, error=None):
+    task.update(status=status, error=error, completed_at=datetime.now().isoformat())
+    try:
+        _save_review_regeneration(job_id, job, {chunk_id: task})
+    except OSError:
+        logger.exception("Could not save regeneration result for %s/%s", job_id, chunk_id)
+
+
+def _dispatch_review_regeneration(job_id):
+    work = []
     with queue_lock:
-        job_entry = jobs.get(job_id)
-        if not job_entry:
-            raise ValueError("Job not found.")
-        regen_tasks = job_entry.setdefault("regen_tasks", {})
-        regen_tasks[chunk_id] = {
-            "status": "queued",
-            "requested_at": requested_at,
-            "error": None,
-            "voice": normalized_voice,
-            "engine": normalized_engine,
-            "delivery_instruction": delivery_instruction,
+        job = jobs.get(job_id)
+        control = chunk_regen_controls.get(job_id)
+        if not job or not control or control.get("paused"):
+            return
+        dispatched = control.setdefault("dispatched", {})
+        slots = {
+            True: control.get("fish_workers", 1) - sum(task["engine"] == "fish_audio" for task in dispatched.values()),
+            False: 1 - sum(task["engine"] != "fish_audio" for task in dispatched.values()),
         }
-        control = chunk_regen_controls.setdefault(job_id, {"paused": False, "epoch": 0})
-        epoch = control["epoch"]
+        for chunk_id, task in job.get("regen_tasks", {}).items():
+            if not any(count > 0 for count in slots.values()):
+                break
+            if task["status"] != "queued" or chunk_id in dispatched:
+                continue
+            fish = task["engine"] == "fish_audio"
+            if slots[fish] <= 0:
+                continue
+            slots[fish] -= 1
+            dispatched[chunk_id] = task
+            work.append((fish, chunk_id, task))
+    for fish, chunk_id, task in work:
+        executor = fish_chunk_regen_executor if fish else chunk_regen_executor
+        executor.submit(lambda cid=chunk_id, request=task: _run_review_regeneration(job_id, cid, request))
 
-    def task():
+
+def _run_review_regeneration(job_id, chunk_id, task):
+    try:
+        with queue_lock:
+            job = jobs.get(job_id)
+            control = chunk_regen_controls.get(job_id, {})
+            if (not job or control.get("paused")
+                    or job.get("regen_tasks", {}).get(chunk_id) is not task or task["status"] != "queued"):
+                return
+            epoch = control["epoch"]
+            task.update(status="running", error=None, started_at=datetime.now().isoformat())
         try:
-            while True:
-                with queue_lock:
-                    control = chunk_regen_controls.get(job_id, {})
-                    cancelled = control.get("epoch", 0) != epoch
-                    paused = control.get("paused", False)
-                    if not cancelled and not paused:
-                        jobs[job_id]["regen_tasks"][chunk_id]["status"] = "running"
-                if cancelled:
-                    # Cancelled queued chunks retain their previous audio.
-                    return
-                if not paused:
-                    break
-                time.sleep(0.2)
-            _update_regen_status(job_id, chunk_id, status="running", started_at=datetime.now().isoformat(), error=None)
-            _perform_chunk_regeneration(job_id, chunk_id, text_to_render, voice_override=normalized_voice,
-                                       engine_override=normalized_engine, delivery_instruction=delivery_instruction,
-                                       emotion_strength=emotion_strength)
-            _update_regen_status(job_id, chunk_id, status="completed", completed_at=datetime.now().isoformat())
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Chunk regeneration failed for job %s chunk %s: %s", job_id, chunk_id, exc, exc_info=True)
-            _update_regen_status(
-                job_id,
-                chunk_id,
-                status="failed",
-                error=str(exc),
-                completed_at=datetime.now().isoformat(),
+            _perform_chunk_regeneration(
+                job_id, chunk_id, task["text"], voice_override=task.get("voice"),
+                engine_override=task.get("engine"), delivery_instruction=task.get("delivery_instruction"),
+                emotion_strength=task.get("emotion_strength"),
             )
+        except FishAudioLimit as exc:
+            with queue_lock:
+                if control["epoch"] != epoch:
+                    _finish_review_regeneration(job_id, job, chunk_id, task, "cancelled", "Cancelled; existing audio retained.")
+                else:
+                    control.update(paused=True, reason=str(exc))
+                    _finish_review_regeneration(job_id, job, chunk_id, task, "queued", str(exc))
+            logger.warning("Job %s regeneration paused: %s", job_id, exc)
+        except Exception as exc:
+            logger.error("Chunk regeneration failed for job %s chunk %s: %s", job_id, chunk_id, exc, exc_info=True)
+            with queue_lock:
+                _finish_review_regeneration(job_id, job, chunk_id, task, "failed", str(exc))
+        else:
+            with queue_lock:
+                _finish_review_regeneration(job_id, job, chunk_id, task, "completed")
+    finally:
+        with queue_lock:
+            dispatched = chunk_regen_controls.get(job_id, {}).get("dispatched", {})
+            if dispatched.get(chunk_id) is task:
+                dispatched.pop(chunk_id)
+        _dispatch_review_regeneration(job_id)
 
-    chunk_regen_executor.submit(task)
+
+def _schedule_chunk_regenerations(job_id, requests, *, retry=False):
+    live_config = load_config()
+    fish_workers = max(1, min(FISH_REVIEW_MAX_PARALLEL, int(live_config.get("fish_audio_max_parallel") or 1)))
+    with queue_lock:
+        job = jobs.get(job_id)
+        if not job:
+            raise ValueError("Job not found.")
+        if job.get("review_fx_active") or job.get("post_process_active"):
+            raise ValueError("Wait for the current audio update to finish.")
+        snapshot = job.get("config_snapshot") or {}
+        if job.get("chapter_mode") and snapshot.get("chapter_fallback_words") and job.get("status") in {"queued", "processing", "pausing"}:
+            raise ValueError("Pause the job before regenerating a chapter chunk.")
+
+        tasks = job.setdefault("regen_tasks", {})
+        valid_chunks = {chunk.get("id"): chunk for chunk in job.get("chunks") or []}
+        queued = {}
+        requested_at = datetime.now().isoformat()
+        for request_data in requests:
+            chunk_id = request_data.get("chunk_id")
+            previous = tasks.get(chunk_id) or {}
+            chunk = valid_chunks.get(chunk_id) or {}
+            if not chunk_id or (job.get("chunks") is not None and not chunk):
+                raise ValueError("Chunk not found.")
+            if previous.get("status") in {"queued", "running"}:
+                raise ValueError(f"Chunk {chunk_id} is already in the regeneration queue.")
+            if retry:
+                if previous.get("status") not in {"failed", "cancelled"}:
+                    raise ValueError(f"Chunk {chunk_id} has no failed or cancelled request to retry.")
+                request_data = {**previous, "text": previous.get("text") or chunk.get("text")}
+            text = request_data.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"Chunk {chunk_id} does not have text to regenerate.")
+            engine = request_data.get("engine") or snapshot.get("tts_engine") or chunk.get("engine")
+            if engine is not None and not isinstance(engine, str):
+                raise ValueError("The engine name must be text.")
+            engine = _normalize_engine_name(engine) if engine else None
+            strength = request_data.get("emotion_strength")
+            if strength is not None:
+                strength = _validate_review_emotion_strength(strength)
+                if engine != "index_tts":
+                    raise ValueError("Emotion strength override is supported only by IndexTTS.")
+            direction = request_data.get("delivery_instruction")
+            if direction is not None and (not isinstance(direction, str) or re.search(r"\[/?(?:direction|emotion)\]", direction, re.IGNORECASE)):
+                raise ValueError("Enter voice direction without [direction] tags.")
+
+            queued[chunk_id] = {
+                "status": "queued", "requested_at": requested_at, "error": None,
+                "text": text.strip(), "voice": _normalize_voice_payload(request_data.get("voice")),
+                "engine": engine, "delivery_instruction": direction, "emotion_strength": strength,
+            }
+
+        _save_review_regeneration(job_id, job, queued)
+        tasks.update(queued)
+        control = chunk_regen_controls.setdefault(job_id, {"paused": False, "epoch": 0})
+        control["fish_workers"] = fish_workers
+    _dispatch_review_regeneration(job_id)
+    return list(queued)
+
+
+def _schedule_chunk_regeneration(job_id, chunk_id, text_to_render, voice_payload=None,
+                                 engine_override=None, delivery_instruction=None, emotion_strength=None):
+    _schedule_chunk_regenerations(job_id, [{
+        "chunk_id": chunk_id, "text": text_to_render, "voice": voice_payload, "engine": engine_override,
+        "delivery_instruction": delivery_instruction, "emotion_strength": emotion_strength,
+    }])
 
 
 @app.route('/api/library/<job_id>/regeneration-control', methods=['GET', 'POST'])
 def control_library_regeneration(job_id: str):
-    """Cooperative controls: an in-flight synthesis finishes before pausing."""
+    """Pause or cancel pending work without discarding in-flight audio."""
+    action = None
     with queue_lock:
         job = jobs.get(job_id)
         if not job:
@@ -2270,17 +2420,30 @@ def control_library_regeneration(job_id: str):
             action = (request.get_json(silent=True) or {}).get("action")
             if action not in {"pause", "resume", "cancel"}:
                 return jsonify(success=False, error="Unknown regeneration action."), 400
-            control["paused"] = action == "pause"
             if action == "cancel":
+                cancelled = {chunk_id: {**task, "status": "cancelled", "completed_at": datetime.now().isoformat(),
+                                        "error": "Cancelled by user; existing audio retained."}
+                             for chunk_id, task in job.get("regen_tasks", {}).items() if task.get("status") == "queued"}
+                try:
+                    _save_review_regeneration(job_id, job, cancelled)
+                except OSError:
+                    logger.exception("Could not save cancellation for %s", job_id)
+                    return jsonify(success=False, error="Could not save the queue cancellation."), 500
                 control["epoch"] += 1
-                for task in job.get("regen_tasks", {}).values():
-                    if task.get("status") == "queued":
-                        task.update(status="failed", error="Cancelled by user; existing audio retained.",
-                                    completed_at=datetime.now().isoformat())
-        return jsonify(success=True, paused=control["paused"],
-                       message="Paused after the current chunk." if control["paused"] else
-                       "Queue stopped; an already-running chunk may finish." if request.method == 'POST' and action == 'cancel' else
-                       "Regeneration queue active.")
+                job.get("regen_tasks", {}).update(cancelled)
+            control["paused"] = action == "pause"
+            if action != "pause":
+                control.pop("reason", None)
+        paused = control["paused"]
+        reason = control.get("reason")
+    if action == "resume":
+        _dispatch_review_regeneration(job_id)
+    message = "Regeneration queue active."
+    if paused:
+        message = reason or "Paused. Requests already in flight may finish."
+    elif action == "cancel":
+        message = "Queue cancelled. Requests already in flight may finish."
+    return jsonify(success=True, paused=paused, message=message)
 
 
 @contextmanager
@@ -2788,25 +2951,52 @@ def _get_qwen3_voice_design_model(config: Dict[str, Any]):
         return qwen3_voice_design_model
 
 
+def _qwen_voice_design_rocm_python() -> Path:
+    return Path(__file__).resolve().parent / "engines" / "qwen3" / ".venv-rocm" / (
+        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    )
+
+
+def _qwen_voice_design_runtime_error(config: Dict[str, Any]) -> str:
+    if config.get("qwen3_voice_design_backend") == "rocm":
+        python = _qwen_voice_design_rocm_python()
+        if python.is_file() and (python.parent.parent / ".rocm_ready").is_file():
+            return ""
+        return "Install the AMD ROCm runtime with scripts/setup_qwen3_rocm.py, then retry."
+    if not isolated_engine_available("qwen3_custom"):
+        return "Qwen3-TTS VoiceDesign is not installed. Install Qwen3-TTS from Settings → Engine Settings."
+    return ""
+
+
 def _run_isolated_qwen_voice_design(request_payload: Dict[str, Any]) -> Dict[str, Any]:
     """Run casting in Qwen's persistent isolated process and keep its model warm."""
+    from src.process_lifecycle import stop_owned_worker
+
     global qwen3_voice_design_process, qwen3_voice_design_log_handle
     python = Path(__file__).resolve().parent / "engines" / "qwen3" / ".venv" / (
         "Scripts/python.exe" if os.name == "nt" else "bin/python"
     )
+    if request_payload.get("device") == "rocm":
+        python = _qwen_voice_design_rocm_python()
     worker = Path(__file__).resolve().parent / "engines" / "qwen3_voice_design_worker.py"
     if not python.is_file() or not worker.is_file():
         raise ImportError("Qwen3-TTS isolated runtime is not installed.")
     with gpu_generation_lifecycle_lock, qwen3_voice_design_process_lock:
         _release_cached_narration_engines()
-        if qwen3_voice_design_process is None or qwen3_voice_design_process.poll() is not None:
+        if qwen3_voice_design_process is not None and (
+            qwen3_voice_design_process.poll() is not None
+            or qwen3_voice_design_process.args[0] != str(python)
+        ):
+            stop_owned_worker(qwen3_voice_design_process)
+            qwen3_voice_design_process = None
+        if qwen3_voice_design_process is None:
             log_path = Path(__file__).resolve().parent / "data" / "qwen3-voice-design-worker.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             if qwen3_voice_design_log_handle:
                 qwen3_voice_design_log_handle.close()
             qwen3_voice_design_log_handle = log_path.open("a", encoding="utf-8", errors="replace")
             qwen3_voice_design_process = subprocess.Popen(
-                [str(python), "-u", str(worker)],
+                [str(python), "-X", "utf8", "-u", str(worker)],
                 cwd=str(Path(__file__).resolve().parent),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -3067,6 +3257,10 @@ def _engine_signature(engine_name: str, config: Dict) -> str:
             str(bool(config.get("elevenlabs_use_speaker_boost", True))),
         )
         return f"{engine_name}::{'|'.join(parts)}"
+    if engine_name == "fish_audio":
+        values = {key: config.get(key, default) for key, default in FISH_AUDIO_DEFAULTS.items()}
+        values.update(_fish_audio_credentials(config))
+        return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
     if engine_name == "openai_tts":
         parts = (
             (config.get("openai_tts_api_key") or "").strip(),
@@ -3448,6 +3642,13 @@ def _create_engine(engine_name: str, config: Dict) -> TtsEngineBase:
             use_speaker_boost=bool(config.get("elevenlabs_use_speaker_boost", True)),
         )
 
+    if engine_name == "fish_audio":
+        return FishAudioEngine(
+            {**config, **_fish_audio_credentials(config)},
+            prompt_dir=VOICE_PROMPT_DIR,
+            transcript_lookup=_get_voice_prompt_transcript,
+        )
+
     if engine_name == "openai_tts":
         base_url = (config.get("openai_tts_base_url") or DEFAULT_OPENAI_TTS_BASE_URL).strip()
         api_key = (config.get("openai_tts_api_key") or "").strip()
@@ -3713,7 +3914,8 @@ def _build_sections_from_matches(
     text: str,
     matches: List[re.Match],
     default_label: str,
-    base_offset: int = 0
+    base_offset: int = 0,
+    balance_tags: bool = True,
 ) -> List[Dict[str, Any]]:
     sections: List[Dict[str, Any]] = []
     if not matches:
@@ -3726,25 +3928,55 @@ def _build_sections_from_matches(
     # preceding section. Regex matches may start at [/direction] or [narrator],
     # so normalize boundaries before slicing either adjacent section.
     boundaries = []
-    for match in matches:
+    for idx, match in enumerate(matches):
         start = match.start()
         prefix = re.match(r'(?:\s*\[/[a-zA-Z0-9_\-]+\]\s*)+', text[start:])
         if prefix:
             start += prefix.end()
-        opening = re.search(r'\[([a-zA-Z0-9_\-]+)\]\s*$', text[:start])
+        previous_end = matches[idx - 1].end() if idx else 0
+        prefix_text = text[previous_end:start]
+        opening = re.search(r'\[([a-zA-Z0-9_\-]+)\]\s*$', prefix_text)
         if opening:
-            start = opening.start()
+            start = previous_end + opening.start()
         instruction = re.search(
             r'\[(direction|emotion)\](?:(?!\[/?(?:direction|emotion)\]).)*'
-            r'\[/\1\]\s*$', text[:start], re.DOTALL | re.IGNORECASE,
+            r'\[/\1\]\s*$', text[previous_end:start], re.DOTALL | re.IGNORECASE,
         )
         if instruction:
-            start = instruction.start()
+            start = previous_end + instruction.start()
         boundaries.append(start)
+
+    tags = iter(re.finditer(
+        r'(?:\[(?:direction|emotion)\](?P<cue>.*?)\[/(?:direction|emotion)\]\s*)?'
+        r'\[(?P<speaker>[a-zA-Z0-9_\-]+)\](?P<body>.*?)\[/(?P=speaker)\]',
+        text, re.DOTALL | re.IGNORECASE,
+    )) if balance_tags and "[" in text else iter(())
+    active_tag = next(tags, None)
+
+    def tag_at_boundary(position):
+        nonlocal active_tag
+        while active_tag and active_tag.end("body") < position:
+            active_tag = next(tags, None)
+        if active_tag and active_tag.start("body") < position < active_tag.end("body"):
+            return active_tag
+        return None
+
+    def section_content(start, end):
+        opening = tag_at_boundary(start)
+        closing = tag_at_boundary(end)
+        content = text[start:end].strip()
+        if content and opening:
+            speaker = opening.group("speaker")
+            cue = opening.group("cue")
+            prefix = f"[direction]{cue}[/direction]" if cue else ""
+            content = f"{prefix}[{speaker}]{content}"
+        if content and closing:
+            content += f"[/{closing.group('speaker')}]"
+        return content
 
     first_start = boundaries[0]
     if first_start > 0:
-        pre_content = text[:first_start].strip()
+        pre_content = section_content(0, first_start)
         if pre_content:
             # Create a "Title" section for content before the first heading.
             # Only do this if the first match is not at the very start (position 0),
@@ -3765,8 +3997,7 @@ def _build_sections_from_matches(
         # before the heading keyword. When the next match begins with a closing speaker tag
         # (e.g. "[/narrator]\n\n[narrator]\nCHAPTER IX"), that closing tag actually belongs
         # to the CURRENT chapter's content — extend end to include it.
-        next_chunk = text[raw_end:]
-        close_prefix = _leading_close_tag_re.match(next_chunk)
+        close_prefix = _leading_close_tag_re.match(text[raw_end:raw_end + 512])
         if close_prefix:
             end = raw_end + len(close_prefix.group(1))
         else:
@@ -3779,19 +4010,20 @@ def _build_sections_from_matches(
         #   CHAPTER VIII          <- match.start() is here
         #   ...prose...
         #   [/narrator]
-        preceding = text[:start]
+        previous_end = matches[idx - 1].end() if idx else 0
+        preceding = text[previous_end:start]
         preceding_stripped = preceding.rstrip('\r\n ')
         last_newline = preceding_stripped.rfind('\n')
         preceding_line = preceding_stripped[last_newline + 1:] if last_newline >= 0 else preceding_stripped
         if _lone_open_tag_re.match(preceding_line.strip()):
             # Rewind start to the beginning of that opening-tag line
-            start = len(preceding_stripped) - len(preceding_line.lstrip())
+            start = previous_end + len(preceding_stripped) - len(preceding_line.lstrip())
 
         leading_close_tags = _leading_close_tags_re.match(text[start:end])
         if leading_close_tags:
             start += leading_close_tags.end()
 
-        content = text[start:end].strip()
+        content = section_content(start, end)
         if not content:
             continue
         heading_raw = (match.group(0) or "").strip()
@@ -3825,17 +4057,67 @@ def split_text_into_sections(text: str, section_headings: Optional[Any] = None) 
     return [{"title": "Full Story", "content": clean_text}] if clean_text else []
 
 
-def split_text_into_book_sections(text: str, section_headings: Optional[Any] = None) -> Dict[str, Any]:
+def split_text_into_book_sections(text: str, section_headings: Optional[Any] = None, *, localized=True) -> Dict[str, Any]:
     """Return a flat section structure with legacy-compatible result keys."""
-    section_pattern = _build_section_heading_pattern(section_headings)
+    section_pattern = _build_section_heading_pattern(section_headings, localized)
     section_matches = list(section_pattern.finditer(text))
     if section_matches:
-        sections = _build_sections_from_matches(text, section_matches, "Section")
+        sections = _build_sections_from_matches(text, section_matches, "Section", balance_tags=localized)
         return {"kind": "section", "books": [], "sections": sections}
 
     clean_text = text.strip()
     sections = [{"title": "Full Story", "content": clean_text}] if clean_text else []
     return {"kind": "none", "books": [], "sections": sections}
+
+
+AUTO_CHAPTER_WORDS = 3000
+
+
+def _audio_sections(text, headings, fallback_words=AUTO_CHAPTER_WORDS):
+    hierarchy = split_text_into_book_sections(text, headings, localized=bool(fallback_words))
+    if not fallback_words or hierarchy["kind"] != "none":
+        return hierarchy
+    words = text.split(maxsplit=fallback_words)
+    if len(words) <= fallback_words:
+        return hierarchy
+
+    processor = TextProcessor(chunk_size=fallback_words)
+    tagged = processor.has_speaker_tags(text)
+    segments = processor.parse_speaker_segments(text) if tagged else [{"text": text}]
+    parts = []
+    current = []
+    count = 0
+    for segment in segments:
+        passages = []
+        for passage in processor.chunk_text(segment["text"], allow_attached_pause_markers=tagged):
+            passage_words = passage.split()
+            if len(passage_words) > fallback_words:
+                passages.extend(" ".join(passage_words[start:start + fallback_words])
+                                for start in range(0, len(passage_words), fallback_words))
+            else:
+                passages.append(passage)
+        for passage in passages:
+            size = len(passage.split())
+            if count and count + size > fallback_words and pause_seconds_for_text(passage) is None:
+                parts.append("\n".join(current))
+                current, count = [], 0
+            if tagged and pause_seconds_for_text(passage) is None:
+                speaker = segment["speaker"]
+                direction = segment.get("delivery_instruction")
+                if direction:
+                    passage = f"[direction]{direction}[/direction][{speaker}]{passage}[/{speaker}]"
+                else:
+                    passage = f"[{speaker}]{passage}[/{speaker}]"
+            current.append(passage)
+            count += size
+    if current:
+        parts.append("\n".join(current))
+    if len(parts) < 2:
+        return hierarchy
+    return {
+        "kind": "section", "books": [], "automatic": True,
+        "sections": [{"title": f"Part {idx}", "content": part} for idx, part in enumerate(parts, 1)],
+    }
 
 
 def _resolve_llm_chunk_size(config: Dict[str, Any]) -> int:
@@ -4854,6 +5136,8 @@ def _is_chatterbox_engine(engine_name: str) -> bool:
 
 
 def _create_text_processor_for_engine(engine_name: str, chunk_size: int, config: Optional[Dict] = None) -> TextProcessor:
+    if _normalize_engine_name(engine_name) == "fish_audio":
+        return TextProcessor(chunk_strategy="characters", char_soft_limit=1000, char_hard_limit=1200)
     if _normalize_engine_name(engine_name) in GEMINI_TTS_MODELS:
         limit = max(120, min(3000, int((config or {}).get('gemini_tts_chunk_size', 1000))))
         return TextProcessor(chunk_strategy='characters', char_soft_limit=limit,
@@ -5029,7 +5313,7 @@ def estimate_total_chunks(
     processor = _create_text_processor_for_engine(engine_name or DEFAULT_CONFIG["tts_engine"], chunk_size, config)
     sections = [{"content": text}]
     if split_by_chapter:
-        detected = split_text_into_sections(text, section_headings)
+        detected = _audio_sections(text, section_headings, (config or {}).get("chapter_fallback_words", 0))["sections"]
         if detected:
             sections = detected
 
@@ -5101,6 +5385,9 @@ def _run_queued_job(job_data: Dict[str, Any], *, cloud_slot: bool = False) -> No
             if not job_entry or job_entry.get("status") in {
                 "paused", "archived", "deleted", "cancelled"
             }:
+                return
+            # A Fish Audio quota pause can leave an older dispatch in the queue.
+            if job_entry.get("engine") == "fish_audio" and job_entry.get("status") != "queued":
                 return
             current_job_ids.add(job_id)
             current_job_id = job_id
@@ -5442,7 +5729,7 @@ def _process_audio_job(job_data):
         book_sections = []
         book_mode = False
         if split_by_chapter:
-            hierarchy = split_text_into_book_sections(text, section_headings)
+            hierarchy = _audio_sections(text, section_headings, config.get("chapter_fallback_words", 0))
             if hierarchy.get("kind") == "book" and hierarchy.get("books"):
                 book_mode = True
                 book_sections = hierarchy.get("books") or []
@@ -5471,7 +5758,7 @@ def _process_audio_job(job_data):
         
         output_format = config['output_format']
         crossfade_seconds = float(config.get('crossfade_duration', 0) or 0)
-        merger = None if review_mode else AudioMerger(
+        merger = AudioMerger(
             crossfade_ms=int(max(0.0, crossfade_seconds) * 1000),
             intro_silence_ms=int(max(0, config.get('intro_silence_ms', 0) or 0)),
             inter_chunk_silence_ms=int(max(0, config.get('inter_chunk_silence_ms', 0) or 0)),
@@ -5626,6 +5913,10 @@ def _process_audio_job(job_data):
             if normalized == "title":
                 return base_dir / "title", chapter_folder_idx, True, "title"
 
+            if normalized in {"пролог", "эпилог"}:
+                slug = {"пролог": "prologue", "эпилог": "epilogue"}[normalized]
+                return base_dir / slug, chapter_folder_idx, False, slug
+
             non_chapter_sections = {
                 "introduction",
                 "intro",
@@ -5649,12 +5940,12 @@ def _process_audio_job(job_data):
                 return base_dir / folder_name, chapter_folder_idx, False, folder_name
 
             chapter_like = re.match(
-                r"^(chapter|book|part|section|letter)\b",
+                r"^(chapter|book|part|section|letter|глава|часть)\b",
                 normalized,
                 flags=re.IGNORECASE,
             )
-            if title and not chapter_like:
-                folder_name = slugify_filename(title, "section").lower()
+            folder_name = slugify_filename(title, "").lower()
+            if folder_name and not chapter_like:
                 return base_dir / folder_name, chapter_folder_idx, False, folder_name
 
             folder_name = f"chapter_{chapter_folder_idx:02d}"
@@ -5681,6 +5972,8 @@ def _process_audio_job(job_data):
         def generate_chunks(chapter_idx: int, section_text: str, output_dir: Path):
             if cancel_flags.get(job_id, False):
                 raise JobCancelled()
+            if pause_flags.get(job_id, False):
+                raise JobPaused()
 
             # IndexTTS pre-build: all chunks were already generated in one subprocess.
             # Return the cached files for this chapter's output_dir directly.
@@ -5853,7 +6146,10 @@ def _process_audio_job(job_data):
 
             # Engines may restart their own filenames at zero on every call.
             # Stage every batch, then commit with stable section-relative indices.
+            fish_audio = engine_name == "fish_audio"
             render_dir = output_dir / f".tts-render-{uuid.uuid4().hex}"
+            if fish_audio:
+                render_dir = output_dir / ".fish-audio-pending"
             render_dir.mkdir(parents=True, exist_ok=True)
 
             final_files_by_order: Dict[int, str] = {}
@@ -5969,6 +6265,7 @@ def _process_audio_job(job_data):
                     "edge_tts": "edge_tts_max_parallel",
                     "elevenlabs": "elevenlabs_max_parallel",
                     "openai_tts": "openai_tts_max_parallel",
+                    "fish_audio": "fish_audio_max_parallel",
                     "localai_tts": "localai_tts_max_parallel",
                     "breeze_api": "breeze_api_max_parallel",
                     "gemini_tts": "gemini_tts_max_parallel",
@@ -5989,10 +6286,22 @@ def _process_audio_job(job_data):
                     bool(config.get("group_chunks_by_speaker", False))
                     and not pause_descriptors
                 )
+            if fish_audio:
+                def check_fish_audio_stop():
+                    if cancel_event.is_set() or cancel_flags.get(job_id, False):
+                        raise JobCancelled()
+                    if pause_cb():
+                        raise JobPaused()
+
+                engine_kwargs["check_stop"] = check_fish_audio_stop
+                engine_kwargs["checkpoint_indices"] = [
+                    section_skip + int(descriptor["order_index"]) for descriptor in normal_descriptors
+                ]
             _total_text_chunks = sum(len(seg.get("chunks") or []) for seg in segments)
             if job_log:
                 job_log.info("  chapter_idx=%d  segments=%d  text_chunks=%d  output_dir=%s",
                              chapter_idx, len(segments), _total_text_chunks, output_dir)
+            keep_pending = fish_audio
             try:
                 audio_files = (
                     run_with_cancel(lambda: engine.generate_batch(**engine_kwargs))
@@ -6008,8 +6317,13 @@ def _process_audio_job(job_data):
                                if index in final_files_by_order]
                 if len(audio_files) != len(flat_segments):
                     raise RuntimeError("TTS engine did not return all requested chunks")
+                keep_pending = False
+            except JobCancelled:
+                keep_pending = False
+                raise
             finally:
-                shutil.rmtree(render_dir, ignore_errors=True)
+                if not keep_pending:
+                    shutil.rmtree(render_dir, ignore_errors=True)
             if job_log:
                 job_log.info("  engine returned %d audio file(s) for chapter_idx=%d",
                              len(audio_files) if audio_files else 0, chapter_idx)
@@ -6026,7 +6340,7 @@ def _process_audio_job(job_data):
             """
             if not hasattr(engine, 'generate_batch_prebuilt'):
                 return
-            if not split_by_chapter:
+            if not split_by_chapter or config.get("chapter_fallback_words"):
                 return
             from src.engines.index_tts_engine import IndexTTSEngine  # noqa: F401
             if not isinstance(engine, (IndexTTSEngine, DotsTTSEngine)):
@@ -6308,143 +6622,50 @@ def _process_audio_job(job_data):
                         post_total = total_chunks * (2 if generate_full_story else 1)
                         init_post_process(post_total)
                     
-                    # Phase 1: Generate chunks for all chapters (sequential)
                     chapter_folder_idx = 1
-                    merge_tasks = []  # Collect merge tasks for parallel processing
-                    
-                    for idx, chapter in enumerate(chapter_sections, start=1):
-                        if cancel_flags.get(job_id, False):
-                            raise JobCancelled()
+                    merge_chunk_offset = 0
+                    used_chapter_dirs = set()
 
+                    for idx, chapter in enumerate(chapter_sections):
                         section_title = (chapter.get("title") or "").strip()
-                        chapter_dir, chapter_folder_idx, is_title_section, slug_default = _resolve_section_output_dir(
-                            job_dir,
-                            section_title,
-                            chapter_folder_idx,
+                        chapter_dir, chapter_folder_idx, _, slug_default = _resolve_section_output_dir(
+                            job_dir, section_title, chapter_folder_idx,
                         )
+                        if config.get("chapter_fallback_words") and chapter_dir in used_chapter_dirs:
+                            chapter_dir = chapter_dir.with_name(f"{chapter_dir.name}-{idx + 1:02d}")
+                        used_chapter_dirs.add(chapter_dir)
                         chunk_dir = chapter_dir / "chunks"
-                        job_log.info(
-                            "Section folder map: title='%s' -> %s",
-                            section_title,
-                            os.path.relpath(chapter_dir, job_dir),
-                        )
-                        job_log.info("Generating audio for chapter %d: '%s'", idx, chapter.get('title', ''))
-                        audio_files = generate_chunks(idx - 1, chapter["content"], chunk_dir)
+                        job_log.info("Generating chapter %d ('%s')", idx + 1, section_title)
+                        audio_files = generate_chunks(idx, chapter["content"], chunk_dir)
                         if not audio_files:
-                            logger.warning(f"Chapter {idx} had no audio chunks; skipping")
-                            job_log.warning("Chapter %d produced no audio chunks — skipping", idx)
+                            job_log.warning("Chapter %d produced no audio chunks; skipping", idx + 1)
                             continue
-                        job_log.info("Chapter %d generated %d chunk file(s)", idx, len(audio_files))
 
                         if all_full_story_chunks is not None:
                             all_full_story_chunks.extend(audio_files)
+                        if not review_mode:
                             chunk_dirs_to_cleanup.append(chunk_dir)
 
-                        slug = slugify_filename(chapter.get('title'), slug_default)
-                        output_filename = f"{slug}.{output_format}"
-                        output_path = chapter_dir / output_filename
+                        slug = slugify_filename(section_title, slug_default)
+                        record = {
+                            "index": idx,
+                            "title": section_title,
+                            "chunk_dir": os.path.relpath(chunk_dir, job_dir),
+                            "chunk_files": [os.path.relpath(path, job_dir) for path in audio_files],
+                            "chapter_dir": os.path.relpath(chapter_dir, job_dir),
+                            "output_filename": f"{slug}.{output_format}",
+                        }
+                        if review_mode and idx not in _restored_chapter_indices:
+                            review_manifest["chapters"].append(record)
+                            review_manifest["chunk_dirs_to_cleanup"].append(record["chunk_dir"])
 
-                        if review_mode:
-                            chapter_index = idx - 1  # 0-indexed to match chunk.chapter_index
-                            if chapter_index not in _restored_chapter_indices:
-                                rel_chunk_dir = os.path.relpath(chunk_dir, job_dir)
-                                rel_chapter_dir = os.path.relpath(chapter_dir, job_dir)
-                                rel_chunk_files = [os.path.relpath(path, job_dir) for path in audio_files]
-                                review_manifest["chapters"].append({
-                                    "index": chapter_index,
-                                    "title": chapter['title'],
-                                    "chunk_dir": rel_chunk_dir,
-                                    "chunk_files": rel_chunk_files,
-                                    "chapter_dir": rel_chapter_dir,
-                                    "output_filename": output_filename,
-                                })
-                                review_manifest["chunk_dirs_to_cleanup"].append(rel_chunk_dir)
-                        else:
-                            # Collect merge task for parallel processing
-                            merge_tasks.append({
-                                "idx": idx,
-                                "title": chapter['title'],
-                                "audio_files": audio_files,
-                                "output_path": output_path,
-                                "chapter_dir": chapter_dir,
-                                "chunk_dir": chunk_dir,
-                                "relative_path": Path(chapter_dir.name) / output_filename
-                            })
-                    
-                    # Phase 2: Process merges in parallel
-                    if merge_tasks and not review_mode:
-                        merge_chunk_offset = 0
-                        total_merge_tasks = len(merge_tasks)
-                        completed_merges = [0]  # Use list for mutable shared state in threads
-                        
-                        def merge_task_wrapper(task):
-                            """Wrapper function for parallel merge execution"""
-                            if cancel_flags.get(job_id, False):
-                                raise JobCancelled()
-                            
-                            idx = task["idx"]
-                            title = task["title"]
-                            audio_files = task["audio_files"]
-                            output_path = task["output_path"]
-                            chapter_dir = task["chapter_dir"]
-                            chunk_dir = task["chunk_dir"]
-                            
-                            # Calculate offset for this task
-                            task_offset = merge_chunk_offset + sum(len(t["audio_files"]) for t in merge_tasks if t["idx"] < idx)
-                            
-                            if job_log:
-                                job_log.info("Merging chapter %d ('%s'): %d chunks -> %s",
-                                             idx, title, len(audio_files), output_path)
-                            
-                            merger.merge_wav_files(
-                                input_files=audio_files,
-                                output_path=str(output_path),
-                                format=output_format,
-                                cleanup_chunks=not generate_full_story,
-                                progress_callback=lambda ratio, offset=task_offset, count=len(audio_files): (
-                                    update_post_process_progress(offset, count, ratio)
-                                ),
-                            )
-                            
-                            if job_log:
-                                job_log.info("Merge complete: %s (exists=%s)", output_path.name, output_path.exists())
-                            
-                            # Update progress and cleanup
-                            update_progress(0)
+                        if not review_mode or config.get("chapter_fallback_words"):
+                            working = _publish_working_chapter(job_id, job_dir, record, merger, output_format)
+                            _persist_job_state(job_id, force=True)
+                        if not review_mode:
+                            chapter_outputs.append({**_working_chapter_summary(working), "index": idx + 1})
+                            merge_chunk_offset += len(audio_files)
                             update_post_process(len(audio_files))
-                            with queue_lock:
-                                completed_merges[0] += 1
-                            
-                            # Cleanup empty chunk directory
-                            if chunk_dir.exists() and not generate_full_story:
-                                try:
-                                    chunk_dir.rmdir()
-                                except OSError:
-                                    pass
-                            
-                            return task
-                        
-                        # Execute merges in parallel using ThreadPoolExecutor
-                        # Use CPU count for dynamic worker allocation, capped at total tasks
-                        max_workers = min(os.cpu_count() or 4, total_merge_tasks)
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                            # Submit all merge tasks
-                            future_to_task = {executor.submit(merge_task_wrapper, task): task for task in merge_tasks}
-                            
-                            # Wait for all to complete
-                            for future in concurrent.futures.as_completed(future_to_task):
-                                try:
-                                    task = future.result()
-                                    # Append to chapter_outputs in original order
-                                    chapter_outputs.append({
-                                        "index": task["idx"],
-                                        "title": task["title"],
-                                        "file_url": f"/static/audio/{job_id}/{task['relative_path'].as_posix()}",
-                                        "relative_path": task["relative_path"].as_posix()
-                                    })
-                                except Exception as e:
-                                    logger.error(f"Merge task failed: {e}")
-                                    raise
             else:
                 if not review_mode:
                     init_post_process(total_chunks)
@@ -6501,6 +6722,9 @@ def _process_audio_job(job_data):
         except Exception:
             raise
 
+
+        if pause_flags.get(job_id, False):
+            raise JobPaused()
 
         if all_full_story_chunks and not review_mode:
             full_story_name = f"full_story.{output_format}"
@@ -6614,6 +6838,16 @@ def _process_audio_job(job_data):
             jobs[job_id]['timing_metrics'] = timing_metrics
         _persist_job_state(job_id, force=True)
 
+        if not generate_full_story:
+            for chunk_dir in chunk_dirs_to_cleanup:
+                try:
+                    for chunk_path in chunk_dir.iterdir():
+                        if chunk_path.is_file() and chunk_path.suffix.lower() in {".wav", ".mp3", ".ogg", ".flac"}:
+                            chunk_path.unlink()
+                    chunk_dir.rmdir()
+                except OSError as exc:
+                    logger.debug("Leaving chapter chunks in %s: %s", chunk_dir, exc)
+
         # Also write timing_metrics into chunks_metadata.json so the library can read it from disk.
         try:
             _cmeta_path = job_dir / "chunks_metadata.json"
@@ -6638,7 +6872,22 @@ def _process_audio_job(job_data):
         if config.get("cleanup_vram_after_job", False):
             _cleanup_engine_vram(engine_name)
         
-    except JobPaused:
+    except (JobPaused, FishAudioLimit) as exc:
+        fish_limit = str(exc) if isinstance(exc, FishAudioLimit) else None
+        if fish_limit:
+            logger.warning("Job %s paused: %s", job_id, fish_limit)
+            if job_log:
+                job_log.warning("%s", fish_limit)
+            paused_ids = []
+            with queue_lock:
+                for other_id, other in jobs.items():
+                    if (other.get("engine") == "fish_audio" and other.get("status") == "queued"
+                            and (other.get("config_snapshot") or {}).get("fish_audio_provider", "native")
+                            == config.get("fish_audio_provider", "native")):
+                        other.update(status="paused", paused_at=datetime.now().isoformat(), error=fish_limit)
+                        paused_ids.append(other_id)
+            for other_id in paused_ids:
+                _persist_job_state(other_id, force=True)
         logger.info(f"Job {job_id} paused – stopping after current chunk")
         if job_log:
             job_log.info("JOB PAUSED at chunk %d / %d", processed_chunks, total_chunks)
@@ -6666,6 +6915,8 @@ def _process_audio_job(job_data):
             if job_entry:
                 job_entry['status'] = 'paused'
                 job_entry['paused_at'] = datetime.now().isoformat()
+                if fish_limit:
+                    job_entry['error'] = fish_limit
                 job_entry['timing_metrics'] = timing.snapshot()
                 job_entry['eta_seconds'] = None
                 job_entry['last_update'] = datetime.now().isoformat()
@@ -6792,39 +7043,39 @@ def _enqueue_breeze_voice_design_task(task_type: str, payload: Dict[str, Any]) -
     return job_id
 
 
+def _retry_qwen_voice_design_preview(payload, config, job_id, *, previous_error=None):
+    last_error = previous_error
+    for attempt in range(int(previous_error is not None), VOICE_DESIGN_MAX_ATTEMPTS):
+        attempt_payload = dict(payload)
+        if attempt:
+            try:
+                retry_seed = (int(payload.get("seed")) + attempt) & 0x7fffffff
+            except (TypeError, ValueError):
+                retry_seed = uuid.uuid4().int & 0x7fffffff
+            attempt_payload["seed"] = retry_seed
+            logger.warning(
+                "Retrying Qwen3 VoiceDesign task %s with seed %s after: %s",
+                job_id, retry_seed, last_error,
+            )
+        try:
+            result = _generate_voice_design_preview(attempt_payload, config)
+            return {**result, "attempts": attempt + 1, "task_id": job_id}
+        except Exception as exc:
+            last_error = exc
+            _cleanup_qwen_voice_design_generation(force_cuda=True)
+    raise last_error or RuntimeError("Qwen3 VoiceDesign generation failed.")
+
+
 def process_qwen3_voice_design_preview_task(job_data: Dict[str, Any]) -> None:
     """Process a queued Qwen3 VoiceDesign preview request."""
     job_id = job_data["job_id"]
     payload = job_data.get("payload") or {}
     config = job_data.get("config") or load_config()
     try:
-        result = None
-        last_error = None
-        original_seed = payload.get("seed")
-        for attempt in range(VOICE_DESIGN_MAX_ATTEMPTS):
-            attempt_payload = dict(payload)
-            if attempt:
-                try:
-                    retry_seed = (int(original_seed) + attempt) & 0x7fffffff
-                except (TypeError, ValueError):
-                    retry_seed = uuid.uuid4().int & 0x7fffffff
-                attempt_payload["seed"] = retry_seed
-                logger.warning(
-                    "Retrying Qwen3 VoiceDesign task %s with seed %s after: %s",
-                    job_id,
-                    retry_seed,
-                    last_error,
-                )
-            try:
-                result = _generate_voice_design_preview(attempt_payload, config)
-                result["attempts"] = attempt + 1
-                break
-            except Exception as exc:
-                last_error = exc
-                _cleanup_qwen_voice_design_generation(force_cuda=True)
-        if result is None:
-            raise last_error or RuntimeError("Qwen3 VoiceDesign generation failed.")
-        result["task_id"] = job_id
+        if "items" in payload:
+            result = {"items": _generate_qwen_voice_design_batch(payload["items"], config, job_id)}
+        else:
+            result = _retry_qwen_voice_design_preview(payload, config, job_id)
         with queue_lock:
             job_entry = jobs.get(job_id)
             if job_entry:
@@ -7025,6 +7276,46 @@ def load_config():
     return config
 
 
+def _fish_audio_key(config):
+    saved = str(config.get("fish_audio_api_key") or "").strip()
+    if saved:
+        return saved
+    if fish_audio_root(config.get("fish_audio_base_url")) == DEFAULT_FISH_AUDIO_BASE_URL:
+        return (os.getenv("FISH_AUDIO_API_KEY") or os.getenv("FISH_API_KEY") or "").strip()
+    return ""
+
+
+FISH_OPENROUTER_SHARED_SETTINGS = (
+    "openrouter_api_key", "openrouter_base_url", "openai_tts_api_key", "openai_tts_base_url",
+)
+
+
+def _fish_audio_openrouter_key(config):
+    key = str(config.get("fish_audio_openrouter_api_key") or os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if key:
+        return key
+    if str(config.get("openrouter_base_url") or DEFAULT_OPENROUTER_BASE_URL).strip().rstrip("/") == FISH_OPENROUTER_BASE_URL:
+        key = str(config.get("openrouter_api_key") or "").strip()
+        if key:
+            return key
+    if str(config.get("openai_tts_base_url") or "").strip().rstrip("/") == f"{FISH_OPENROUTER_BASE_URL}/audio/speech":
+        return str(config.get("openai_tts_api_key") or "").strip()
+    return ""
+
+
+def _fish_audio_credentials(config):
+    if config.get("fish_audio_provider") == "openrouter":
+        return {"fish_audio_openrouter_api_key": _fish_audio_openrouter_key(config)}
+    return {"fish_audio_api_key": _fish_audio_key(config)}
+
+
+def _fish_audio_configured(config):
+    try:
+        return any(_fish_audio_credentials(config).values())
+    except FishAudioError:
+        return False
+
+
 def _redact_config_secrets(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Return a job-safe config snapshot without persisted API credentials."""
     snapshot = copy.deepcopy(config or {})
@@ -7043,7 +7334,22 @@ def _hydrate_config_secrets(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     current = load_config()
     for key in SECRET_CONFIG_KEYS:
         if not hydrated.get(key) and current.get(key):
+            if key == "fish_audio_api_key":
+                try:
+                    if fish_audio_root(hydrated.get("fish_audio_base_url")) != fish_audio_root(current.get("fish_audio_base_url")):
+                        continue
+                except FishAudioError:
+                    continue
             hydrated[key] = current[key]
+    # Older snapshots keep their selected model, subject to current spending controls.
+    if hydrated.get("tts_engine") == "fish_audio":
+        if hydrated.get("fish_audio_provider") == "openrouter":
+            # Keep shared credentials paired with their current URLs.
+            hydrated.update({key: current[key] for key in FISH_OPENROUTER_SHARED_SETTINGS})
+        if current.get("fish_audio_free_only") is not False:
+            hydrated["fish_audio_free_only"] = True
+        if hydrated.get("fish_audio_paid_model_ack") != current.get("fish_audio_paid_model_ack"):
+            hydrated["fish_audio_paid_model_ack"] = ""
     current_profiles = {
         str(profile.get("id") or ""): profile
         for profile in (current.get("llm_backup_profiles") or [])
@@ -7829,6 +8135,20 @@ def get_elevenlabs_catalog():
     })
 
 
+@app.route('/api/fish-audio/test-connection', methods=['POST'])
+def test_fish_audio_connection():
+    """Check the saved Fish Audio API key without making a synthesis request."""
+    config = load_config()
+    expected_provider = (request.get_json(silent=True) or {}).get("fish_audio_expected_provider")
+    if expected_provider is not None and expected_provider != config["fish_audio_provider"]:
+        return jsonify({"success": False, "error": "Save the Fish Audio provider before testing."}), 409
+    try:
+        _create_engine("fish_audio", config).check_connection()
+        return jsonify({"success": True})
+    except FishAudioError as exc:
+        return jsonify({"success": False, "error": str(exc)}), exc.status if exc.status in {400, 401, 402, 403, 429} else 502
+
+
 @app.route('/api/openai-tts/catalog', methods=['GET', 'POST'])
 def get_openai_tts_catalog():
     """GET reads the saved choices; POST verifies the unsaved official credentials."""
@@ -8148,15 +8468,16 @@ def _clean_voice_design_instruction(
 def _build_qwen_voice_design_instruction(
     payload: Dict[str, Any],
     max_chars: int = MAX_QWEN_VOICE_DESIGN_INSTRUCTION_CHARS,
+    default_language: str = "Russian",
 ) -> tuple[str, str]:
     """Build an instruction from voice traits, never from the narrative profile."""
+    language = (payload.get("language") or "").strip() or default_language
     structured = any(
         key in payload for key in ("voice_type", "voice_design_prompt", "required_gender")
     )
     if not structured:
         # Voice Manager supplies a complete manual instruction and remains supported.
         instruct = _clean_voice_design_instruction(payload.get("instruct") or "", max_chars)
-        language = (payload.get("language") or "English").strip() or "English"
         return instruct, language
 
     gender = (payload.get("gender") or "").strip().lower()
@@ -8194,18 +8515,24 @@ def _build_qwen_voice_design_instruction(
     instruct = _clean_voice_design_instruction(instruct, max_chars)
     if not expected.search(instruct):
         raise ValueError(f'Final VoiceDesign instruction must contain "{gender_phrase}".')
-    return instruct, "English"
+    return instruct, language
 
 
-def _ensure_voice_design_preview_length(text: str) -> str:
+def _ensure_voice_design_preview_length(text: str, language: str = "English") -> str:
     """Pad unusually short custom previews so casting samples demonstrate the voice."""
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     if not cleaned:
         return cleaned
-    padding = (
-        "The speaker continues with clear articulation and natural pacing, moving from calm reflection "
-        "through firm conviction and rising urgency to demonstrate a believable emotional range for audiobook dialogue."
-    )
+    match language.casefold():
+        case "russian":
+            padding = QWEN_VOICE_DESIGN_PREVIEW_TEXT
+        case "english":
+            padding = (
+                "The speaker continues with clear articulation and natural pacing, moving from calm reflection "
+                "through firm conviction and rising urgency to demonstrate a believable emotional range for audiobook dialogue."
+            )
+        case _:
+            return cleaned
     while len(cleaned.split()) < MIN_VOICE_DESIGN_PREVIEW_WORDS:
         cleaned = f"{cleaned.rstrip()} {padding}"
     return cleaned
@@ -8227,10 +8554,15 @@ def _cleanup_qwen_voice_design_generation(*, force_cuda: bool = False) -> None:
         logger.debug("Qwen3 VoiceDesign cleanup skipped: %s", exc)
 
 
-@_serialize_gpu_generation
-def _generate_voice_design_preview(payload: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
-    text = _ensure_voice_design_preview_length(payload.get("text") or "")
+def _prepare_qwen_voice_design_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
     instruct, language = _build_qwen_voice_design_instruction(payload)
+    sample = (payload.get("text") or "").strip()
+    if not sample and language.casefold() in {"russian", "auto"}:
+        sample = QWEN_VOICE_DESIGN_PREVIEW_TEXT
+    padding_language = language
+    if language.casefold() == "auto" and re.search(r"[а-яё]", sample, re.IGNORECASE):
+        padding_language = "Russian"
+    text = _ensure_voice_design_preview_length(sample, padding_language)
     if not text:
         raise ValueError("Text is required to generate a preview.")
 
@@ -8253,26 +8585,57 @@ def _generate_voice_design_preview(payload: Dict[str, Any], config: Dict[str, An
         seed = uuid.uuid4().int & 0x7fffffff
     seed = max(0, min(seed, 0x7fffffff))
 
+    return {
+        "text": text, "instruct": instruct, "language": language,
+        "seed": seed, "generation_kwargs": generation_kwargs,
+    }
+
+
+def _run_qwen_voice_design_previews(previews, config):
     started_at = time.perf_counter()
-    temporary_output = Path(tempfile.gettempdir()) / f"tts-story-qwen-{uuid.uuid4().hex}.wav"
-    try:
+    model_id = (config.get("qwen3_voice_design_model_id") or "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign").strip()
+    device = (config.get("qwen3_custom_device") or "auto").strip()
+    if config.get("qwen3_voice_design_backend") == "rocm":
+        device = "rocm"
+    request_payload = {
+        "id": uuid.uuid4().hex,
+        "seed": previews[0]["seed"],
+        "generation_kwargs": previews[0]["generation_kwargs"],
+        "model_id": model_id,
+        "device": device,
+        "dtype": (config.get("qwen3_custom_dtype") or "bfloat16").strip(),
+        "attention": (config.get("qwen3_custom_attn_implementation") or "flash_attention_2").strip(),
+    }
+    batch_size = len(previews)
+    with tempfile.TemporaryDirectory(prefix="tts-story-qwen-") as directory:
+        paths = [Path(directory) / f"{index}.wav" for index in range(batch_size)]
+        items = [{
+            "text": preview["text"], "instruct": preview["instruct"] or "",
+            "language": preview["language"], "output_path": str(path),
+        } for preview, path in zip(previews, paths)]
+        request_payload.update(items[0] if batch_size == 1 else {"items": items})
         with gpu_inference_lock:
-            worker_result = _run_isolated_qwen_voice_design({
-                "id": uuid.uuid4().hex,
-                "text": text,
-                "instruct": instruct or "",
-                "language": language,
-                "seed": seed,
-                "generation_kwargs": generation_kwargs,
-                "output_path": str(temporary_output),
-                "model_id": (config.get("qwen3_voice_design_model_id") or "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign").strip(),
-                "device": (config.get("qwen3_custom_device") or "auto").strip(),
-                "dtype": (config.get("qwen3_custom_dtype") or "bfloat16").strip(),
-                "attention": (config.get("qwen3_custom_attn_implementation") or "flash_attention_2").strip(),
-            })
-        raw_audio, sr = sf.read(temporary_output, dtype="float32")
-    finally:
-        temporary_output.unlink(missing_ok=True)
+            worker_result = _run_isolated_qwen_voice_design(request_payload)
+        results = []
+        for index, (preview, path) in enumerate(zip(previews, paths)):
+            try:
+                result = _finalize_qwen_voice_design_preview(
+                    path, preview, model_id, worker_result, started_at,
+                )
+                if batch_size > 1:
+                    result["batch"] = {
+                        "seed": request_payload["seed"], "size": batch_size, "index": index,
+                    }
+            except Exception as exc:
+                if batch_size == 1:
+                    raise
+                result = {"error": str(exc)}
+            results.append(result)
+    return results
+
+
+def _finalize_qwen_voice_design_preview(path, preview, model_id, worker_result, started_at):
+    raw_audio, sr = sf.read(path, dtype="float32")
     audio_data = _apply_voice_design_cleanup(raw_audio, int(sr))
     duration_seconds = float(len(audio_data)) / float(sr)
     if duration_seconds < MIN_VOICE_DESIGN_PREVIEW_SECONDS:
@@ -8291,46 +8654,93 @@ def _generate_voice_design_preview(payload: Dict[str, Any], config: Dict[str, An
     wav_bytes = buffer.getvalue()
     encoded = base64.b64encode(wav_bytes).decode("ascii")
     elapsed_seconds = time.perf_counter() - started_at
-    cuda_metrics = {
+    gpu_metrics = {
         key: worker_result[key]
-        for key in ("cuda_allocated_mb", "cuda_reserved_mb", "cuda_peak_allocated_mb")
+        for key in ("backend", "gpu_name", "cuda_allocated_mb", "cuda_reserved_mb",
+                    "cuda_peak_allocated_mb", "cuda_peak_reserved_mb")
         if key in worker_result
     }
     logger.info(
-        "Qwen3 VoiceDesign completed seed=%s duration=%.1fs elapsed=%.1fs allocated=%sMB reserved=%sMB peak=%sMB",
-        seed,
+        "Qwen3 VoiceDesign completed seed=%s duration=%.1fs elapsed=%.1fs backend=%s gpu=%s allocated=%sMB reserved=%sMB peak=%sMB",
+        preview["seed"],
         duration_seconds,
         elapsed_seconds,
-        cuda_metrics.get("cuda_allocated_mb", "n/a"),
-        cuda_metrics.get("cuda_reserved_mb", "n/a"),
-        cuda_metrics.get("cuda_peak_allocated_mb", "n/a"),
+        gpu_metrics.get("backend", "n/a"),
+        gpu_metrics.get("gpu_name", "n/a"),
+        gpu_metrics.get("cuda_allocated_mb", "n/a"),
+        gpu_metrics.get("cuda_reserved_mb", "n/a"),
+        gpu_metrics.get("cuda_peak_allocated_mb", "n/a"),
     )
     return {
         "audio_base64": encoded,
         "mime_type": "audio/wav",
         "engine": "qwen3_voice_design",
         "cleanup_applied": True,
-        "instruction": instruct,
-        "preview_text": text,
+        "instruction": preview["instruct"],
+        "preview_text": preview["text"],
         "duration_seconds": duration_seconds,
         "elapsed_seconds": elapsed_seconds,
-        "language": language,
-        "model": (config.get("qwen3_voice_design_model_id") or "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign").strip(),
-        "sampling_parameters": generation_kwargs,
-        "seed": seed,
+        "language": preview["language"],
+        "model": model_id,
+        "sampling_parameters": preview["generation_kwargs"],
+        "seed": preview["seed"],
         "wav_sha256": hashlib.sha256(wav_bytes).hexdigest(),
-        **cuda_metrics,
+        **gpu_metrics,
     }
+
+
+@_serialize_gpu_generation
+def _generate_voice_design_preview(payload: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
+    preview = _prepare_qwen_voice_design_preview(payload)
+    return _run_qwen_voice_design_previews([preview], config)[0]
+
+
+@_serialize_gpu_generation
+def _generate_qwen_voice_design_batch(payloads, config, job_id):
+    results = [{} for _ in payloads]
+    compatible = {}
+    for index, payload in enumerate(payloads):
+        try:
+            preview = _prepare_qwen_voice_design_preview(payload)
+            sampling = tuple(sorted(preview["generation_kwargs"].items()))
+            compatible.setdefault(sampling, []).append((index, preview))
+        except (ValueError, TypeError, AttributeError) as exc:
+            results[index] = {"error": str(exc)}
+
+    for group in compatible.values():
+        if len(group) < 2:
+            continue
+        try:
+            batch_results = _run_qwen_voice_design_previews([preview for _, preview in group], config)
+        except Exception as exc:
+            logger.warning("Qwen3 VoiceDesign batch %s failed, retrying individually: %s", job_id, exc)
+            continue
+        for (index, _), result in zip(group, batch_results):
+            results[index] = {**result, "attempts": 1, "task_id": job_id}
+
+    for index, payload in enumerate(payloads):
+        result = results[index]
+        # An empty slot needs a singleton call. A generated but invalid WAV gets
+        # the same new-seed retry as a singleton. Invalid input is reported as-is.
+        if not result or (result.get("error") and result.get("attempts")):
+            try:
+                results[index] = _retry_qwen_voice_design_preview(
+                    payload, config, job_id, previous_error=result.get("error"),
+                )
+            except Exception as exc:
+                results[index] = {"error": str(exc)}
+    return results
 
 
 @_serialize_gpu_generation
 def _generate_breeze_voice_design_preview(payload: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
     """Generate a reference-free Breeze casting sample in the persistent Breeze worker."""
-    text = _ensure_voice_design_preview_length(payload.get("text") or "")
     instruct, language = _build_qwen_voice_design_instruction(
         payload,
         max_chars=MAX_BREEZE_VOICE_DESIGN_INSTRUCTION_CHARS,
+        default_language="English",
     )
+    text = _ensure_voice_design_preview_length(payload.get("text") or "")
     if not text:
         raise ValueError("Text is required to generate a preview.")
     if str(language or "English").lower() not in {"english", "chinese", "auto"}:
@@ -8487,6 +8897,7 @@ def _save_voice_design_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             "model": payload.get("model"),
             "sampling_parameters": payload.get("sampling_parameters") or {"mode": "Qwen defaults"},
             "seed": payload.get("seed"),
+            **({"batch": payload["batch"]} if isinstance(payload.get("batch"), dict) else {}),
             "task_id": payload.get("source_task_id"),
             "candidate_group_id": payload.get("candidate_group_id"),
             "candidate_label": payload.get("candidate_label"),
@@ -9354,6 +9765,8 @@ def _serialize_chunk_for_response(job_id: str, chunk: Dict[str, Any]) -> Dict[st
         "file_url": _chunk_file_url(job_id, chunk.get("relative_file")),
         "duration_seconds": chunk.get("duration_seconds"),
         "regenerated_at": chunk.get("regenerated_at"),
+        "modified_at": chunk.get("modified_at"),
+        "review_fx": chunk.get("review_fx"),
         "voice": chunk.get("voice_label"),
         "voice_assignment": chunk.get("voice_assignment"),
     }
@@ -9363,18 +9776,26 @@ def _serialize_chunk_for_response(job_id: str, chunk: Dict[str, Any]) -> Dict[st
 def get_job_chunks(job_id: str):
     """Return chunk metadata for a review-enabled job."""
     try:
+        chapter_index = request.args.get("chapter_index", type=int)
         with queue_lock:
             job_entry = jobs.get(job_id)
             if not job_entry:
                 return jsonify({"success": False, "error": "Job not found"}), 404
             _ensure_review_ready(job_entry)
-            chunks = [dict(item) for item in (job_entry.get("chunks") or [])]
-            regen_tasks = copy.deepcopy(job_entry.get("regen_tasks") or {})
+            chunks = [dict(item) for item in (job_entry.get("chunks") or [])
+                      if chapter_index is None or item.get("chapter_index") == chapter_index]
+            regen_tasks = {key: {field: value for field, value in task.items()
+                                 if field != "text" or task.get("status") in {"failed", "cancelled"}}
+                           for key, task in (job_entry.get("regen_tasks") or {}).items()}
+            if chapter_index is not None:
+                regen_tasks = {chunk["id"]: regen_tasks[chunk["id"]] for chunk in chunks if chunk["id"] in regen_tasks}
             review_status = {
                 "status": job_entry.get("status"),
                 "chapter_mode": job_entry.get("chapter_mode"),
                 "full_story_requested": job_entry.get("full_story_requested"),
                 "has_active_regen": _has_active_regen_tasks(job_entry),
+                "regen_paused": bool(chunk_regen_controls.get(job_id, {}).get("paused")),
+                "regen_pause_reason": chunk_regen_controls.get(job_id, {}).get("reason"),
                 "engine": job_entry.get("engine"),
                 "post_process_active": bool(job_entry.get("post_process_active")),
                 "post_process_percent": int(job_entry.get("post_process_percent") or 0),
@@ -9551,8 +9972,10 @@ def request_full_job_regeneration(job_id: str):
                 voice_payload = overrides.get("voice")
                 engine_override = overrides.get("engine") or global_engine_override
                 tasks_to_schedule.append((chunk_id, text_value, voice_payload, engine_override))
-        for chunk_id, text_value, voice_payload, engine_override in tasks_to_schedule:
-            _schedule_chunk_regeneration(job_id, chunk_id, text_value, voice_payload, engine_override=engine_override)
+        _schedule_chunk_regenerations(job_id, [
+            {"chunk_id": chunk_id, "text": text_value, "voice": voice_payload, "engine": engine_override}
+            for chunk_id, text_value, voice_payload, engine_override in tasks_to_schedule
+        ])
         return jsonify({"success": True, "queued_chunks": len(tasks_to_schedule)})
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
@@ -9561,7 +9984,133 @@ def request_full_job_regeneration(job_id: str):
         return jsonify({"success": False, "error": "Failed to queue full regeneration"}), 500
 
 
+def _serialize_review_audio_edits(route):
+    @wraps(route)
+    def handle(job_id):
+        lock = _review_audio_locks[job_id]
+        if not lock.acquire(blocking=False):
+            return jsonify(success=False, error="This recording is already being updated."), 409
+        try:
+            return route(job_id)
+        finally:
+            lock.release()
+
+    return handle
+
+
+@app.route('/api/jobs/<job_id>/review/regen-batch', methods=['POST'])
+def request_batch_chunk_regeneration(job_id):
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(success=False, error="Regeneration must specify the selected chunks."), 400
+    retry_ids = data.get("retry_chunk_ids")
+    retry = retry_ids is not None
+    if retry and (not isinstance(retry_ids, list) or not all(isinstance(item, str) for item in retry_ids)):
+        return jsonify(success=False, error="Specify the failed or cancelled chunks to retry."), 400
+    requests = [{"chunk_id": chunk_id} for chunk_id in retry_ids] if retry else data.get("chunks")
+    if not isinstance(requests, list) or not requests or not all(
+        isinstance(item, dict) and isinstance(item.get("chunk_id"), str) for item in requests
+    ):
+        return jsonify(success=False, error="Regeneration must specify the selected chunks."), 400
+    try:
+        with queue_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return jsonify(success=False, error="Job not found."), 404
+            _ensure_review_ready(job)
+        queued = _schedule_chunk_regenerations(job_id, requests, retry=retry)
+        return jsonify(success=True, chunk_ids=queued)
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    except OSError:
+        logger.exception("Could not save regeneration queue for %s", job_id)
+        return jsonify(success=False, error="Could not save the regeneration queue."), 500
+
+
+@app.route('/api/jobs/<job_id>/review/role-fx', methods=['POST'])
+@_serialize_review_audio_edits
+def apply_review_role_fx(job_id):
+    """Apply a post-processing preset to existing chunks without calling TTS."""
+    from src.library_audio_effects import normalize_review_fx, write_review_fx
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, error="Specify the chunks and audio effects to apply."), 400
+    chunk_ids = data.get("chunk_ids")
+    if not isinstance(chunk_ids, list) or not chunk_ids or not all(isinstance(item, str) for item in chunk_ids):
+        return jsonify(success=False, error="Specify the chunks to process."), 400
+    try:
+        effects = normalize_review_fx(data.get("effects"))
+        with queue_lock:
+            job_entry = jobs.get(job_id)
+            if not job_entry:
+                return jsonify(success=False, error="Job not found."), 404
+            _ensure_review_ready(job_entry)
+            if _has_active_regen_tasks(job_entry) or job_entry.get("status") in {"queued", "processing", "pausing"}:
+                return jsonify(success=False, error="Wait for audio generation to finish."), 409
+            job_dir = _job_dir_from_entry(job_id, job_entry)
+            by_id = {chunk.get("id"): chunk for chunk in job_entry.get("chunks", [])}
+            target_chunks = [by_id.get(chunk_id) for chunk_id in dict.fromkeys(chunk_ids)]
+            if any(not chunk or not chunk.get("relative_file") for chunk in target_chunks):
+                raise ValueError("Some selected chunks have no audio available.")
+            job_entry["review_fx_active"] = True
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+
+    updated = []
+    errors = []
+    try:
+        for chunk in target_chunks:
+            try:
+                duration = write_review_fx(job_dir / chunk["relative_file"], effects)
+            except Exception:
+                logger.exception("Could not apply audio effects to %s/%s", job_id, chunk["id"])
+                errors.append(chunk["id"])
+                continue
+            with queue_lock:
+                chunk.update(review_fx=effects, duration_seconds=duration, modified_at=datetime.now().isoformat())
+                updated.append(_serialize_chunk_for_response(job_id, chunk))
+        if updated and not _persist_chunks_metadata(job_id, job_dir):
+            return jsonify(success=False, error="Audio changed but its settings could not be saved.", chunks=updated), 500
+        return jsonify(success=bool(updated), processed=len(updated), chunks=updated, failed_chunk_ids=errors,
+                       error="Could not process the selected audio." if not updated else None), 200 if updated else 422
+    finally:
+        with queue_lock:
+            job_entry.pop("review_fx_active", None)
+
+
+@app.route('/api/jobs/<job_id>/review/role-fx/preview', methods=['POST'])
+def preview_review_role_fx(job_id):
+    """Listen to the selected settings on one original chunk without saving."""
+    import io
+    import soundfile as sf
+    from src.library_audio_effects import normalize_review_fx, original_review_audio, render_review_fx
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, error="Specify the chunk and audio effects to preview."), 400
+    try:
+        effects = normalize_review_fx(data.get("effects"))
+        job_dir = OUTPUT_DIR / job_id
+        chunk = next((item for item in _load_chunks_metadata(job_dir) if item.get("id") == data.get("chunk_id")), None)
+        if not chunk or not chunk.get("relative_file"):
+            return jsonify(success=False, error="Chunk not found."), 404
+        path = job_dir / chunk["relative_file"]
+        original = original_review_audio(path)
+        audio, sample_rate = render_review_fx(original if original.is_file() else path, effects)
+        buffer = io.BytesIO()
+        sf.write(buffer, audio, sample_rate, format="WAV")
+        buffer.seek(0)
+        return send_file(buffer, mimetype="audio/wav")
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    except Exception:
+        logger.exception("Could not preview audio effects for %s", job_id)
+        return jsonify(success=False, error="Could not preview these audio effects."), 500
+
+
 @app.route('/api/jobs/<job_id>/review/apply-fx', methods=['POST'])
+@_serialize_review_audio_edits
 def apply_chunk_audio_effects(job_id: str):
     """Apply audio effects (speed, pitch) to one or more chunks without regenerating."""
     from src.audio_effects import AudioPostProcessor, VoiceFXSettings
@@ -9742,6 +10291,60 @@ def preview_chunk_audio_effects(job_id: str):
         return jsonify({"success": False, "error": "Failed to preview audio effects"}), 500
 
 
+def _read_working_chapters(job_dir: Path) -> dict:
+    try:
+        return json.loads((job_dir / "working_chapters.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def _working_chapter_summary(chapter: dict) -> dict:
+    return {key: chapter[key] for key in ("index", "title", "file_url", "relative_path")}
+
+
+def _working_chapter_is_current(chapter, relative_path, job_dir, chunk_paths):
+    if not chapter or chapter.get("relative_path") != relative_path:
+        return False
+    try:
+        timestamp = (job_dir / relative_path).stat().st_mtime_ns
+        return all(Path(path).stat().st_mtime_ns <= timestamp for path in chunk_paths)
+    except FileNotFoundError:
+        return False
+
+
+def _publish_working_chapter(job_id, job_dir, chapter, merger, output_format):
+    relative_path = (Path(chapter["chapter_dir"]) / chapter["output_filename"]).as_posix()
+    chunk_paths = [str(job_dir / path) for path in chapter["chunk_files"]]
+    with _chunks_metadata_locks[job_id]:
+        working = _read_working_chapters(job_dir)
+        key = str(chapter["index"])
+        if _working_chapter_is_current(working.get(key), relative_path, job_dir, chunk_paths):
+            return working[key]
+        destination = job_dir / relative_path
+        temporary = destination.with_name(f".{destination.stem}.{uuid.uuid4().hex}.{output_format}")
+        try:
+            merger.merge_wav_files(
+                input_files=chunk_paths, output_path=str(temporary),
+                format=output_format, cleanup_chunks=False,
+            )
+            if not temporary.stat().st_size:
+                raise RuntimeError("The chapter merge returned an empty audio file.")
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        entry = {
+            **chapter, "relative_path": relative_path,
+            "file_url": _chunk_file_url(job_id, relative_path),
+            "revision": str(destination.stat().st_mtime_ns),
+        }
+        working[key] = entry
+        write_json_atomic(job_dir / "working_chapters.json", working)
+        with queue_lock:
+            if job_id in jobs:
+                jobs[job_id]["working_chapter_revision"] = entry["revision"]
+        return entry
+
+
 def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str, Any]):
     config_snapshot = copy.deepcopy(job_entry.get("config_snapshot") or load_config())
     merge_options = job_entry.get("merge_options") or {}
@@ -9755,6 +10358,8 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         acx_compliance=bool(merge_options.get("acx_compliance", False)),
     )
     job_dir = _job_dir_from_entry(job_id, job_entry)
+    initial_generation = job_entry.get("status") in {"processing", "pausing"}
+    working_chapters = _read_working_chapters(job_dir) if initial_generation else {}
 
     chapters = manifest.get("chapters", []) or []
     all_full_story_chunks = manifest.get("all_full_story_chunks") or []
@@ -9770,6 +10375,10 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
 
     chapter_outputs = []
     for chapter_step, chapter in enumerate(chapters, start=1):
+        if initial_generation and cancel_flags.get(job_id, False):
+            raise JobCancelled()
+        if initial_generation and pause_flags.get(job_id, False):
+            raise JobPaused()
         rel_chunk_files = chapter.get("chunk_files") or []
         chunk_paths = [str(job_dir / rel_path) for rel_path in rel_chunk_files]
         if not chunk_paths:
@@ -9790,17 +10399,19 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
             entry = jobs.get(job_id)
             if entry:
                 entry["post_process_label"] = f"Merging {chapter_label}"
-        merger.merge_wav_files(
-            input_files=chunk_paths,
-            output_path=str(output_path),
-            format=output_format,
-            cleanup_chunks=False,
-            progress_callback=lambda ratio, step=chapter_step: _update_review_post_progress(
-                job_id,
-                step,
-                ratio,
-            ),
-        )
+        if not _working_chapter_is_current(
+            working_chapters.get(str(chapter.get("index"))),
+            output_path.relative_to(job_dir).as_posix(), job_dir, chunk_paths,
+        ):
+            merger.merge_wav_files(
+                input_files=chunk_paths,
+                output_path=str(output_path),
+                format=output_format,
+                cleanup_chunks=False,
+                progress_callback=lambda ratio, step=chapter_step: _update_review_post_progress(
+                    job_id, step, ratio,
+                ),
+            )
         with queue_lock:
             entry = jobs.get(job_id)
             if entry:
@@ -9826,6 +10437,10 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
         })
 
     full_story_entry = None
+    if initial_generation and cancel_flags.get(job_id, False):
+        raise JobCancelled()
+    if initial_generation and pause_flags.get(job_id, False):
+        raise JobPaused()
     if all_full_story_chunks:
         chunk_paths = [str(job_dir / rel_path) for rel_path in all_full_story_chunks]
         full_story_name = f"full_story.{output_format}"
@@ -9917,6 +10532,11 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
                 "relative_path": rel_path.as_posix(),
             })
 
+    if initial_generation and cancel_flags.get(job_id, False):
+        raise JobCancelled()
+    if initial_generation and pause_flags.get(job_id, False):
+        raise JobPaused()
+
     # Recompilation updates generated output records, but must never discard
     # user-authored Library metadata such as collection/audiobook titles,
     # chapter renames, author, cover details, or word replacements.
@@ -10004,6 +10624,7 @@ def _merge_review_job(job_id: str, job_entry: Dict[str, Any], manifest: Dict[str
 
 
 @app.route('/api/jobs/<job_id>/review/finish', methods=['POST'])
+@_serialize_review_audio_edits
 def finish_review_job(job_id: str):
     """Finalize a review-mode job by merging audio and updating metadata."""
     try:
@@ -10065,6 +10686,11 @@ def preview_audio():
         engine_name = _normalize_engine_name(requested_engine)
     else:
         engine_name = _normalize_engine_name(config.get("tts_engine"))
+    if engine_name == "fish_audio" and "fish_audio_expected_model" in data:
+        if (data.get("fish_audio_expected_provider", config["fish_audio_provider"]) != config["fish_audio_provider"]
+                or data["fish_audio_expected_model"] != config["fish_audio_model"]
+                or data.get("fish_audio_expected_voice") != config.get("fish_audio_default_voice", "")):
+            return jsonify({"success": False, "error": "Save the Fish Audio provider, model and voice before testing."}), 409
     if engine_name == "localai_tts":
         # LocalAI accepts the model's language names/codes, not Kokoro's 'a'.
         lang_code = str(data.get('lang_code') or '').strip()
@@ -10098,7 +10724,7 @@ def preview_audio():
     if engine_name in _QWEN3_ENGINES and lang_code in _KOKORO_LANG_CODES:
         lang_code = 'auto'
 
-    if not voice and not audio_prompt_path and engine_name not in {"audio8_tts", "breeze_tts_2"}:
+    if not voice and not audio_prompt_path and engine_name not in {"audio8_tts", "breeze_tts_2", "fish_audio"}:
         return jsonify({"success": False, "error": "Voice is required for preview."}), 400
 
     try:
@@ -10143,6 +10769,9 @@ def preview_audio():
                 audio_bytes = audio
             else:
                 raise RuntimeError("Unexpected audio format from engine.")
+    except FishAudioError as exc:
+        logger.warning("Fish Audio preview failed: %s", exc)
+        return jsonify({"success": False, "error": str(exc)}), exc.status if exc.status in {400, 401, 402, 403, 413, 429} else 400
     except Exception as exc:
         logger.error("Preview generation failed: %s", exc, exc_info=True)
         return jsonify({"success": False, "error": str(exc)}), 400
@@ -10222,6 +10851,10 @@ def settings():
             config = _redact_config_secrets(config)
         config["remote_engine_management_token"] = ""
         config["lan_password_hash"] = ""
+        config["fish_audio_key_configured"] = _fish_audio_configured({**config, "fish_audio_provider": "native"})
+        config["fish_audio_openrouter_key_configured"] = bool(_fish_audio_openrouter_key(config))
+        config["fish_audio_api_key"] = ""
+        config["fish_audio_openrouter_api_key"] = ""
         config.pop(api_access.HASH_SETTING, None)
         config.pop(api_access.MODE_SETTING, None)
         return jsonify({
@@ -10264,6 +10897,27 @@ def settings():
             config = load_config()
             if not str(new_settings.get("remote_engine_management_token") or "").strip():
                 new_settings.pop("remote_engine_management_token", None)
+            if any(key in new_settings for key in FISH_AUDIO_DEFAULTS):
+                fish_settings = {**current_config, **new_settings}
+                try:
+                    root = fish_audio_root(fish_settings["fish_audio_base_url"])
+                    validate_fish_audio_model(
+                        fish_settings["fish_audio_model"],
+                        fish_settings["fish_audio_free_only"] is not False,
+                        fish_settings["fish_audio_paid_model_ack"],
+                        fish_settings["fish_audio_provider"],
+                    )
+                except FishAudioError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 400
+                if "fish_audio_base_url" in new_settings:
+                    try:
+                        previous_root = fish_audio_root(current_config["fish_audio_base_url"])
+                    except FishAudioError:
+                        previous_root = None
+                    if previous_root != root:
+                        # Keep a stored Bearer key bound to the endpoint it was entered for.
+                        new_settings.setdefault("fish_audio_api_key", "")
+                    new_settings["fish_audio_base_url"] = root
             config.update(new_settings)
             save_config(config)
             
@@ -10543,7 +11197,7 @@ def analyze_text():
             processor = _create_text_processor_for_engine(selected_engine, config["chunk_size"], config)
             stats = processor.get_statistics(text)
             section_headings = data.get("section_headings")
-            hierarchy = split_text_into_book_sections(text, section_headings)
+            hierarchy = _audio_sections(text, section_headings)
             book_matches = hierarchy.get("books") or []
             section_matches = hierarchy.get("sections") or []
 
@@ -10560,7 +11214,7 @@ def analyze_text():
                     "book_count": len(books),
                     "section_count": len(chapters),
                 }
-            elif section_matches:
+            elif section_matches and hierarchy.get("kind") == "section":
                 sections = hierarchy.get("sections") or []
                 stats['section_detection'] = {
                     "detected": True,
@@ -10569,6 +11223,7 @@ def analyze_text():
                     "kind": "section",
                     "book_count": 0,
                     "section_count": len(sections),
+                    "automatic": bool(hierarchy.get("automatic")),
                 }
             else:
                 stats['section_detection'] = {
@@ -10782,6 +11437,8 @@ def resume_job(job_id: str):
             job_entry = jobs.get(job_id)
             if not job_entry:
                 return jsonify({"success": False, "error": "Job not found"}), 404
+            if _has_active_regen_tasks(job_entry):
+                return jsonify({"success": False, "error": "Wait for chapter regeneration to finish"}), 409
             total_chunks = int(job_entry.get("total_chunks") or 0)
             processed_chunks = int(job_entry.get("processed_chunks") or 0)
             post_total = int(job_entry.get("post_process_total") or 0)
@@ -10791,6 +11448,7 @@ def resume_job(job_id: str):
             already_completed = job_entry.get("status") == "completed" or (
                 total_chunks > 0 and processed_chunks >= total_chunks
                 and post_total > 0 and post_done >= post_total
+                and not (job_entry.get("config_snapshot") or {}).get("chapter_fallback_words")
             )
             if already_completed:
                 job_entry["status"] = "completed"
@@ -10799,7 +11457,7 @@ def resume_job(job_id: str):
                 job_entry["interrupted_at"] = None
             else:
                 resumable_statuses = {"paused", "interrupted"}
-                if processed_chunks > 0 or job_entry.get('engine') == 'breeze_api':
+                if processed_chunks > 0 or job_entry.get('engine') in {'breeze_api', 'fish_audio'}:
                     resumable_statuses.add("failed")
                 if job_entry.get("status") not in resumable_statuses:
                     return jsonify({"success": False, "error": "Job is not paused"}), 409
@@ -10837,6 +11495,7 @@ def get_job_details(job_id: str):
                 return jsonify({"success": False, "error": "Job not found"}), 404
             stored_speakers = job_entry.get("speakers")
             text_path = job_entry.get("text_path")
+            job_dir = _job_dir_from_entry(job_id, job_entry) if job_entry.get("job_dir") else None
             payload = {
                 "job_id": job_id,
                 "status": job_entry.get("status"),
@@ -10851,6 +11510,7 @@ def get_job_details(job_id: str):
                 "error": job_entry.get("error") or "",
                 "eta_seconds": job_entry.get("eta_seconds"),
                 "chapter_count": job_entry.get("chapter_count"),
+                "review_mode": bool(job_entry.get("review_mode")),
                 **_queue_output_summary(job_entry),
                 "voice_assignments": job_entry.get("voice_assignments") or {},
                 "chapter_mode": bool(job_entry.get("chapter_mode")),
@@ -10861,6 +11521,13 @@ def get_job_details(job_id: str):
                 "total_chunks": job_entry.get("total_chunks"),
                 "processed_chunks": job_entry.get("processed_chunks"),
             }
+        if job_dir is not None and payload["chapter_mode"]:
+            chapters = _read_working_chapters(job_dir)
+            payload["working_chapters"] = [
+                {**_working_chapter_summary(chapter), "revision": chapter["revision"]}
+                for chapter in sorted(chapters.values(), key=lambda chapter: chapter["index"])
+                if (job_dir / chapter["relative_path"]).is_file()
+            ]
         # Manuscript I/O and speaker extraction run outside queue_lock (the worker's progress
         # updates and /api/queue wait on it). Jobs restored from the DB have no stored
         # speakers: extract them once and keep them on the entry for later light refreshes.
@@ -10897,7 +11564,7 @@ def preview_section_detection():
 
         voice_assignments = _prepare_voice_assignments(text, voice_assignments)
 
-        hierarchy = split_text_into_book_sections(text, section_headings)
+        hierarchy = _audio_sections(text, section_headings)
 
         def preview_content(content: str, limit: int = 220, heading: Optional[str] = None) -> str:
             snippet = (content or "").strip()
@@ -10952,7 +11619,8 @@ def preview_section_detection():
                 "books": [],
                 "sections": sections,
                 "book_count": 0,
-                "section_count": len(sections)
+                "section_count": len(sections),
+                "automatic": bool(hierarchy.get("automatic")),
             })
 
         return jsonify({
@@ -11261,15 +11929,35 @@ def get_gemini_sections():
         text = (data.get('text') or '').strip()
         prefer_chapters = bool(data.get('prefer_chapters', True))
         section_headings = data.get('section_headings')
+        selected_chapters = data.get('selected_chapters')
 
-        if not text:
+        if not text and selected_chapters is None:
             return jsonify({
                 "success": False,
                 "error": "No text provided"
             }), 400
 
         config = load_config()
-        sections = build_gemini_sections(text, prefer_chapters, config, section_headings)
+        if selected_chapters is None:
+            sections = build_gemini_sections(text, prefer_chapters, config, section_headings)
+        else:
+            if not isinstance(selected_chapters, list) or not selected_chapters or any(
+                not isinstance(chapter, dict)
+                or not isinstance(chapter.get('content'), str) or not chapter['content'].strip()
+                or not isinstance(chapter.get('title'), str)
+                for chapter in selected_chapters
+            ):
+                return jsonify({"success": False, "error": "Invalid selected chapters"}), 400
+            sections = []
+            chunk_chapters = _resolve_llm_chunk_chapters(config)
+            chunk_size = _resolve_llm_chunk_size(config)
+            for index, chapter in enumerate(selected_chapters):
+                parts = []
+                if chunk_chapters:
+                    _append_llm_chunks(parts, chapter['content'], chapter['title'], 'section', chunk_size)
+                else:
+                    parts.append({"title": chapter['title'], "content": chapter['content'], "source": "section"})
+                sections.extend({**part, "chapter_index": index} for part in parts)
 
         sanitized = []
         for idx, section in enumerate(sections, start=1):
@@ -11277,7 +11965,8 @@ def get_gemini_sections():
                 "id": idx,
                 "title": section.get('title'),
                 "content": section.get('content'),
-                "source": section.get('source')
+                "source": section.get('source'),
+                **({"chapter_index": section['chapter_index']} if 'chapter_index' in section else {}),
             })
 
         return jsonify({
@@ -11297,6 +11986,8 @@ def get_gemini_sections():
 @app.route('/api/gemini/process-section', methods=['POST'])
 def process_gemini_section():
     """Process a single text section through the configured LLM."""
+    from src.opening_tag_format import OpeningTagError
+
     try:
         from src.structured_output import validate_schema, StructuredOutputError
         from src.directed_output import prepare_direction_request, assemble_directed
@@ -11339,9 +12030,31 @@ def process_gemini_section():
                         known_speakers.append(normalized)
 
         text_processor = TextProcessor()
+        chapter_context = data.get('chapter_context')
+        context_parts = [prompt_prefix]
+        descriptions = data.get('speaker_descriptions')
+        if isinstance(chapter_context, dict):
+            context_parts.append(
+                "Re-prepare the supplied excerpt. Its existing speaker and delivery tags are draft annotations. "
+                "Correct them as needed using the requested format. Preserve all original words in order, "
+                "including any heading that occurs in the excerpt. Do not insert headings, summaries, or explanations."
+            )
+            for key, label in (("book_title", "Book"), ("chapter_title", "Chapter")):
+                value = chapter_context.get(key)
+                if isinstance(value, str) and value.strip():
+                    context_parts.append(f"{label}: {value.strip()}")
+            descriptions = chapter_context.get('speaker_descriptions', descriptions)
+        if isinstance(descriptions, dict):
+            roster = [f"[{role}] {descriptions[role].strip()}" for role in known_speakers
+                      if isinstance(descriptions.get(role), str) and descriptions[role].strip()]
+            if roster:
+                context_parts.append(
+                    "Existing character descriptions (reference only; use a role only when the excerpt supports it):\n"
+                    + "\n".join(roster)
+                )
         prompt = compose_gemini_prompt(
             {"content": content},
-            prompt_prefix,
+            "\n\n".join(part for part in context_parts if part),
             known_speakers
         )
         locked = None
@@ -11376,6 +12089,9 @@ def process_gemini_section():
             **({"direction_audit": audit} if audit is not None else {}),
         })
 
+    except OpeningTagError as exc:
+        return jsonify({"success": False, "error": str(exc), "retryable": False,
+                        "opening_tag_error": exc.details}), 400
     except StructuredOutputError as exc:
         return jsonify({"success": False, "error": str(exc), "retryable": False}), 400
     except ValueError as exc:
@@ -11430,11 +12146,20 @@ def save_prep_progress():
             "sections": data.get('sections') or [],
             "outputs": data.get('outputs') or [],
             "known_speakers": data.get('known_speakers') or [],
+            "active_profile": data.get('active_profile') or "",
             "timestamp": data.get('timestamp') or int(time.time() * 1000),
         }
         progress_file = PREP_PROGRESS_DIR / f"{text_hash}.json"
-        with progress_file.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=PREP_PROGRESS_DIR,
+                                             suffix=".tmp", delete=False) as f:
+                temporary = Path(f.name)
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(temporary, progress_file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         return jsonify({"success": True})
     except Exception as e:
         logger.error("Error saving prep progress: %s", e, exc_info=True)
@@ -11573,6 +12298,8 @@ def generate_audio():
         text_path = _write_job_text(job_id, text)
         text_length = len(text)
         speakers = _extract_speakers_for_text(text)
+        if split_by_chapter:
+            config["chapter_fallback_words"] = AUTO_CHAPTER_WORDS
         estimated_chunks = estimate_total_chunks(
             text,
             split_by_chapter,
@@ -11840,13 +12567,47 @@ def download_audio_bundle(job_id):
         }), 500
 
 
-# Global progress tracking for M4B exports
+# Per-format progress also prevents concurrent exports from overwriting the same artifact.
 m4b_progress = {}
+epub_progress = {}
+_book_export_lock = threading.Lock()
+
+
+def _start_book_export(states, job_id):
+    with _book_export_lock:
+        if states.get(job_id, {}).get("status") == "encoding":
+            return False
+        states[job_id] = {"progress": 0, "status": "encoding", "error": None}
+        return True
+
+
+def _book_export_file(job_dir, metadata, extension):
+    title = metadata.get("audiobook_title") or metadata.get("collection_title") or job_dir.name
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", sanitize_display_title(title)).strip(" .")
+    path = _safe_job_file(job_dir, f"book.{extension}")
+    if not path.is_file():
+        return jsonify(success=False, error="No completed export was found."), 404
+    return send_file(path, mimetype={"m4b": "audio/mp4", "epub": "application/epub+zip"}[extension],
+                     as_attachment=True, download_name=f"{title or job_dir.name}.{extension}")
+
+
+@app.get('/api/download/<job_id>/m4b')
+@app.get('/api/download/<job_id>/epub')
+def download_book_export(job_id):
+    try:
+        job_dir = _safe_job_child(OUTPUT_DIR, job_id)
+        metadata = load_job_metadata(job_dir)
+        if not metadata:
+            return jsonify(success=False, error="Item not found."), 404
+        return _book_export_file(job_dir, metadata, request.path.rsplit("/", 1)[1])
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
 
 
 @app.route('/api/download/<job_id>/m4b', methods=['POST'])
 def download_m4b(job_id):
     """Download audiobook as M4B format with chapter markers."""
+    started = False
     try:
         payload = request.get_json(silent=True) or {}
         bitrate_kbps = int(payload.get("bitrate", 128))
@@ -11854,7 +12615,7 @@ def download_m4b(job_id):
         cover_art_data = payload.get("cover_art")
         allow_non_square_cover = bool(payload.get("allow_non_square_cover", False))
 
-        job_dir = OUTPUT_DIR / job_id
+        job_dir = _safe_job_child(OUTPUT_DIR, job_id)
         if not job_dir.exists():
             return jsonify({
                 "success": False,
@@ -11890,28 +12651,17 @@ def download_m4b(job_id):
         # Collect chapter audio files
         chapter_files = []
         chapter_metadata = []
-        for chapter in chapters:
+        for index, chapter in enumerate(chapters, start=1):
+            title = sanitize_display_title(chapter.get("title")) or f"Chapter {index}"
             relative_path = chapter.get("relative_path")
-            if not relative_path:
-                continue
-            chapter_path = _safe_job_file(job_dir, relative_path)
-            if chapter_path.exists():
-                chapter_files.append(str(chapter_path))
-                chapter_metadata.append({
-                    "title": sanitize_display_title(
-                        chapter.get("title", f"Chapter {chapter.get('index', 0)}")
-                    ),
-                    "start_time": chapter.get("start_time", 0),
-                })
-
-        if not chapter_files:
-            return jsonify({
-                "success": False,
-                "error": "No chapter audio files found"
-            }), 400
+            chapter_path = _safe_job_file(job_dir, relative_path) if relative_path else None
+            if chapter_path is None or not chapter_path.is_file():
+                return jsonify(success=False, error=f"Missing audio for {title}."), 400
+            chapter_files.append(str(chapter_path))
+            chapter_metadata.append({"title": title})
 
         # Handle cover art
-        cover_art_path = None
+        cover_art = None
         if cover_art_data:
             try:
                 import base64
@@ -11940,8 +12690,7 @@ def download_m4b(job_id):
                 if img.mode != "RGB":
                     img = img.convert("RGB")
 
-                cover_art_path = job_dir / "cover_art.jpg"
-                img.save(cover_art_path, "JPEG", quality=95)
+                cover_art = img
             except Exception as e:
                 logger.warning(f"Failed to process cover art: {e}")
                 return jsonify({
@@ -11949,57 +12698,39 @@ def download_m4b(job_id):
                     "error": "Cover art could not be decoded. Select a valid PNG or JPEG image."
                 }), 400
 
-        output_filename = f"{job_id}.m4b"
-        output_path = job_dir / output_filename
+        started = _start_book_export(m4b_progress, job_id)
+        if not started:
+            return jsonify(success=False, error="An M4B export is already running for this item."), 409
 
-        # Initialize progress tracking
-        m4b_progress[job_id] = {"progress": 0, "status": "encoding", "error": None}
+        cover_art_path = None
+        if cover_art:
+            cover_art_path = _safe_job_file(job_dir, "cover_art.jpg")
+            cover_art.save(cover_art_path, "JPEG", quality=95)
 
-        from src.audio_merger import AudioMerger
-        merger = AudioMerger()
-        
         def update_progress(progress):
-            m4b_progress[job_id] = {
-                "progress": progress,
-                "status": "encoding" if progress < 1.0 else "complete",
-                "error": None
-            }
-        
-        try:
-            merger.merge_to_m4b(
-                input_files=chapter_files,
-                output_path=str(output_path),
-                chapter_metadata=chapter_metadata,
-                bitrate_kbps=bitrate_kbps,
-                acx_compliance=acx_compliance,
-                cover_art_path=cover_art_path,
-                progress_callback=update_progress,
-            )
-        except Exception as e:
-            m4b_progress[job_id] = {
-                "progress": m4b_progress.get(job_id, {}).get("progress", 0),
-                "status": "error",
-                "error": str(e)
-            }
-            raise
+            m4b_progress[job_id] = {"progress": progress, "status": "encoding", "error": None}
 
-        # Get audiobook metadata for filename
-        audiobook_title = metadata.get("audiobook_title") or f"audiobook_{job_id}"
-        download_name = f"{audiobook_title}.m4b"
-
-        return send_file(
-            output_path,
-            mimetype='audio/mp4',
-            as_attachment=True,
-            download_name=download_name
+        AudioMerger().merge_to_m4b(
+            input_files=chapter_files,
+            output_path=str(_safe_job_file(job_dir, "book.m4b")),
+            chapter_metadata=chapter_metadata,
+            bitrate_kbps=bitrate_kbps,
+            acx_compliance=acx_compliance,
+            cover_art_path=cover_art_path,
+            progress_callback=update_progress,
         )
+        m4b_progress[job_id] = {"progress": 1.0, "status": "complete", "error": None}
+        if payload.get("prepare_only"):
+            return jsonify(success=True)
+        return _book_export_file(job_dir, metadata, "m4b")
 
-    except Exception as e:
-        logger.error(f"Error generating M4B for {job_id}: {e}", exc_info=True)
-        return jsonify({
-            "success": False,
-            "error": str(e)
-        }), 500
+    except Exception as error:
+        if started:
+            m4b_progress[job_id] = {
+                "progress": m4b_progress[job_id]["progress"], "status": "error", "error": str(error),
+            }
+        logger.exception("Error generating M4B for %s", job_id)
+        return jsonify(success=False, error=str(error)), 400 if isinstance(error, ValueError) else 500
 
 
 @app.route('/api/download/<job_id>/m4b/progress', methods=['GET'])
@@ -12007,6 +12738,51 @@ def m4b_progress_endpoint(job_id):
     """Get progress of M4B generation."""
     progress_info = m4b_progress.get(job_id, {"progress": 0, "status": "not_started", "error": None})
     return jsonify(progress_info)
+
+
+@app.post('/api/download/<job_id>/epub')
+def prepare_epub_export(job_id):
+    from src.epub_export import export_epub
+
+    started = False
+    try:
+        job_dir = _safe_job_child(OUTPUT_DIR, job_id)
+        metadata = load_job_metadata(job_dir)
+        if not metadata:
+            return jsonify(success=False, error="Item not found."), 404
+        payload = request.get_json(silent=True) or {}
+        language = str(payload.get("language") or "und").strip()
+
+        # Review edits update text and audio together. Capture the saved version only when idle.
+        with queue_lock:
+            job = jobs.get(job_id, {})
+            if _has_active_regen_tasks(job):
+                return jsonify(success=False, error="Finish regenerating narration before exporting EPUB."), 409
+
+        started = _start_book_export(epub_progress, job_id)
+        if not started:
+            return jsonify(success=False, error="An EPUB export is already running for this item."), 409
+
+        def update_progress(progress):
+            epub_progress[job_id] = {"progress": progress, "status": "encoding", "error": None}
+
+        export_epub(job_dir, _safe_job_file(job_dir, "book.epub"), metadata, language,
+                    _safe_job_file, update_progress)
+        epub_progress[job_id] = {"progress": 1.0, "status": "complete", "error": None}
+        return jsonify(success=True)
+    except Exception as error:
+        if started:
+            epub_progress[job_id] = {
+                "progress": epub_progress[job_id]["progress"], "status": "error", "error": str(error),
+            }
+        if not isinstance(error, ValueError):
+            logger.exception("Error generating EPUB for %s", job_id)
+        return jsonify(success=False, error=str(error)), 400 if isinstance(error, ValueError) else 500
+
+
+@app.get('/api/download/<job_id>/epub/progress')
+def epub_progress_endpoint(job_id):
+    return jsonify(epub_progress.get(job_id, {"progress": 0, "status": "not_started", "error": None}))
 
 
 _LIBRARY_DURATION_CACHE: Dict[str, Tuple[Tuple[int, int], Optional[float]]] = {}
@@ -12321,6 +13097,10 @@ def _scan_library_listing(job_dirs=None):
                     "audiobook_description": metadata.get("audiobook_description"),
                     "acx_compliance": metadata.get("acx_compliance", False),
                 })
+            continue
+
+        # Working chapters are listed in Queue until the production is finalized.
+        if (job_dir / "working_chapters.json").is_file():
             continue
 
         # Fallback: include chapter/book outputs even if metadata.json is missing.
@@ -12799,7 +13579,22 @@ def restore_library_item_to_review(job_id):
         if not valid_chunks:
             return jsonify({"success": False, "error": "No chunk files found on disk"}), 400
 
+        from src.review_regeneration import load_regeneration_tasks
+
+        regen_tasks = load_regeneration_tasks(job_dir, {chunk["id"] for chunk in valid_chunks if chunk.get("id")})
         with queue_lock:
+            existing_job = jobs.get(job_id)
+            if can_reuse_active_review_job(existing_job, job_dir):
+                return jsonify(success=True, job_id=job_id, already_restored=True,
+                               chunk_count=len(existing_job["chunks"]),
+                               has_active_regen=_has_active_regen_tasks(existing_job))
+            if existing_job and Path(existing_job.get("job_dir") or ".") == job_dir:
+                regen_tasks.update(existing_job.get("regen_tasks") or {})
+            if any(task.get("status") == "queued" for task in regen_tasks.values()):
+                chunk_regen_controls.setdefault(job_id, {
+                    "paused": True, "epoch": 0, "reason": "Queue restored after restart. Select Resume to continue.",
+                    "fish_workers": max(1, min(FISH_REVIEW_MAX_PARALLEL, int(config_snapshot.get("fish_audio_max_parallel") or 1))),
+                })
             jobs[job_id] = {
                 "job_id": job_id,
                 "status": "completed",  # Keep as completed - review happens in library
@@ -12821,7 +13616,7 @@ def restore_library_item_to_review(job_id):
                 },
                 "word_replacements": metadata.get("word_replacements") or [],
                 "chunks": valid_chunks,
-                "regen_tasks": {},
+                "regen_tasks": regen_tasks,
                 "engine": engine_name,
                 "restored_at": datetime.now().isoformat(),
                 "created_at": (
@@ -13397,6 +14192,7 @@ def _rebuild_review_manifest_from_chunks(job_id: str, job_dir: Path, force_rebui
 
 
 @app.route('/api/library/<job_id>/rebuild/chapter', methods=['POST'])
+@_serialize_review_audio_edits
 def rebuild_library_chapter(job_id):
     """Rebuild a single chapter output from review chunks."""
     try:
@@ -13465,6 +14261,7 @@ def rebuild_library_chapter(job_id):
 
 
 @app.route('/api/library/<job_id>/rebuild/full-story', methods=['POST'])
+@_serialize_review_audio_edits
 def rebuild_library_full_story(job_id):
     """Rebuild full story output from review chunks."""
     try:
@@ -13518,6 +14315,7 @@ def rebuild_library_full_story(job_id):
 
 
 @app.route('/api/library/<job_id>/rebuild/selected', methods=['POST'])
+@_serialize_review_audio_edits
 def rebuild_library_selected_chapters(job_id):
     """Rebuild selected chapter outputs from review chunks."""
     try:
@@ -13620,6 +14418,7 @@ def rebuild_library_selected_chapters(job_id):
 
 
 @app.route('/api/library/<job_id>/rebuild/all', methods=['POST'])
+@_serialize_review_audio_edits
 def rebuild_library_all(job_id):
     """Rebuild all chapter outputs and full story from review chunks."""
     try:
@@ -14215,6 +15014,7 @@ def get_queue():
                         "engine": job_info.get("engine"),
                         "chapter_mode": job_info.get("chapter_mode", False),
                         "chapter_count": job_info.get("chapter_count"),
+                        "working_chapter_revision": job_info.get("working_chapter_revision"),
                         "book_mode": job_info.get("book_mode", False),
                         "book_count": job_info.get("book_count"),
                         "resume_from_chunk_index": job_info.get("resume_from_chunk_index"),
@@ -14538,6 +15338,7 @@ def _engine_setup_catalog(config: Optional[Dict[str, Any]] = None) -> List[Dict[
             (config.get("elevenlabs_api_key") or "").strip()
         ), "elevenlabs"),
         ("openai_tts", "OpenAI-compatible TTS", "cloud", openai_ready, "openai-tts"),
+        ("fish_audio", "Fish Audio", "cloud", _fish_audio_configured(config), "fish-audio"),
         ("gemini_tts", "Gemini 3.8 Flash TTS", "cloud", bool((config.get('gemini_tts_api_key') or '').strip()), "gemini-tts"),
         ("gemini_tts_lite", "Gemini 3.8 Flash-Lite TTS", "cloud", bool((config.get('gemini_tts_api_key') or '').strip()), "gemini-tts"),
         ("breeze_api", "Breeze API · Hosted", "cloud", bool(
@@ -15053,8 +15854,8 @@ def health_check():
             CHATTERBOX_TURBO_UNAVAILABLE_REASON if not CHATTERBOX_TURBO_AVAILABLE else ""
         ),
         "qwen3_available": isolated_engine_available("qwen3_custom"),
-        "qwen3_voice_design_available": isolated_engine_available("qwen3_custom"),
-        "qwen3_voice_design_api_version": 2,
+        "qwen3_voice_design_available": not _qwen_voice_design_runtime_error(config),
+        "qwen3_voice_design_api_version": 4,
         "qwen3_voice_design_instruction_max_chars": MAX_QWEN_VOICE_DESIGN_INSTRUCTION_CHARS,
         "breeze_voice_design_available": (
             _breeze_runtime_ready(config)
@@ -15085,6 +15886,8 @@ def health_check():
         ),
         "elevenlabs_available": True,
         "elevenlabs_configured": bool((config.get("elevenlabs_api_key") or "").strip()),
+        "fish_audio_available": True,
+        "fish_audio_configured": _fish_audio_configured(config),
         "openai_tts_available": True,
         "openai_tts_configured": bool(
             (config.get("openai_tts_api_key") or "").strip()
@@ -15125,15 +15928,26 @@ def qwen3_metadata():
 
 @app.route('/api/qwen3/voice-design/preview', methods=['POST'])
 def qwen3_voice_design_preview():
-    if not isolated_engine_available("qwen3_custom"):
+    runtime_error = _qwen_voice_design_runtime_error(load_config())
+    if runtime_error:
         return jsonify({
             "success": False,
-            "error": "Qwen3-TTS VoiceDesign is not installed. Install Qwen3-TTS from Settings → Engine Settings."
+            "error": runtime_error,
         }), 400
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "error": "A preview object is required."}), 400
+    if "items" in payload:
+        items = payload["items"]
+        if (not isinstance(items, list) or not 1 <= len(items) <= MAX_QWEN_VOICE_DESIGN_BATCH_SIZE
+                or not all(isinstance(item, dict) for item in items)):
+            return jsonify({"success": False, "error": "Provide one to four preview objects."}), 400
+        job_id = _enqueue_qwen3_voice_design_task("qwen3_voice_design_preview", payload)
+        return jsonify({"success": True, "job_id": job_id}), 202
     text = (payload.get("text") or "").strip()
 
-    if not text:
+    language = (payload.get("language") or "Russian").strip().casefold()
+    if not text and language not in {"russian", "auto", ""}:
         return jsonify({"success": False, "error": "Text is required to generate a preview."}), 400
     job_id = _enqueue_qwen3_voice_design_task("qwen3_voice_design_preview", payload)
     return jsonify({"success": True, "job_id": job_id}), 202
@@ -15141,10 +15955,11 @@ def qwen3_voice_design_preview():
 
 @app.route('/api/qwen3/voice-design/save', methods=['POST'])
 def qwen3_voice_design_save():
-    if not isolated_engine_available("qwen3_custom"):
+    runtime_error = _qwen_voice_design_runtime_error(load_config())
+    if runtime_error:
         return jsonify({
             "success": False,
-            "error": "Qwen3-TTS VoiceDesign is not installed. Install Qwen3-TTS from Settings → Engine Settings."
+            "error": runtime_error,
         }), 400
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or "").strip()
