@@ -1,4 +1,4 @@
-"""Merge upstream into the local branch and deploy tracked changes on Windows."""
+"""Fast-forward the fork and deploy tracked changes to a nested Windows installation."""
 
 import argparse
 import os
@@ -96,8 +96,8 @@ def main():
     root = checkout.parent if checkout.name == "fish-audio-source" else checkout
     repo = root / "fish-audio-source"
     marker = root / ".local-source-revision"
-    if git(repo, "branch", "--show-current").decode().strip() != "feature/fish-audio-tts":
-        raise RuntimeError("Check out feature/fish-audio-tts in fish-audio-source before updating.")
+    if git(repo, "branch", "--show-current").decode().strip() != "main":
+        raise RuntimeError("Check out the fork's main branch in fish-audio-source before updating.")
     if git(repo, "status", "--porcelain"):
         raise RuntimeError("Commit or resolve local changes in fish-audio-source before updating.")
     if marker.is_file() and args.from_revision:
@@ -107,7 +107,7 @@ def main():
 
     if not args.deploy_only:
         git(repo, "fetch", "origin", "main", capture=False)
-        git(repo, "merge", "--no-edit", "origin/main", capture=False)
+        git(repo, "merge", "--ff-only", "origin/main", capture=False)
     current = git(repo, "rev-parse", "HEAD").decode().strip()
     git(repo, "merge-base", "--is-ancestor", previous, current)
     deploy(root, repo, previous, current)

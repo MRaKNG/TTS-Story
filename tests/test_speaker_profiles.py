@@ -764,3 +764,14 @@ def test_single_profile_request_sends_only_the_selected_speakers_excerpt(monkeyp
         assert captured["prompt"].startswith(configured_prompt)
     assert "We leave before sunrise." in captured["prompt"]
     assert "I will stay here." not in captured["prompt"]
+
+
+def test_qwen_legacy_english_previews_keep_english_padding():
+    prepare = app_module._prepare_qwen_voice_design_preview
+    preview = prepare({"text": "Good morning.", "instruct": "Soft voice"})
+    assert preview["language"] == "English"
+    assert len(preview["text"].split()) >= app_module.MIN_VOICE_DESIGN_PREVIEW_WORDS
+    assert preview["text"].isascii()
+    assert prepare({"text": "Доброе утро."})["language"] == "Russian"
+    assert prepare({})["text"] == app_module.QWEN_VOICE_DESIGN_PREVIEW_TEXT
+    assert prepare({"text": "Bonjour.", "language": "French"})["text"] == "Bonjour."

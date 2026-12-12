@@ -144,3 +144,6 @@ engines/breeze_tts_2/.license_accepted
 # Temporary local dependency/debug artifacts
 /temp_requirements_filtered*.txt
 .local-source-revision
+
+# Nested checkout in legacy Windows installations
+/fish-audio-source/

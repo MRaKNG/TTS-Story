@@ -55,6 +55,7 @@ FORBIDDEN_EXACT_PATHS = {
 }
 
 FORBIDDEN_PREFIXES = (
+    "fish-audio-source/",
     ".cache/",
     ".codex/",
     ".codex-remote-attachments/",
@@ -124,7 +125,7 @@ PLACEHOLDER_SECRET_TERMS = (
     b"fake",
 )
 
-RUNTIME_DIRECTORY_NAMES = {".venv", "venv", "venv.old", "env", "__pycache__"}
+RUNTIME_DIRECTORY_NAMES = {".venv", ".venv-rocm", "venv", "venv.old", "env", "__pycache__"}
 
 # Mirror the local settings snapshot exclusions, but also reject forced staging.
 CONFIG_BACKUP_PATTERNS = (

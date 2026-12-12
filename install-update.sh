@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-REPO_URL="https://github.com/Xerophayze/TTS-Story.git"
+REPO_URL="https://github.com/MRaKNG/TTS-Story.git"
 REPO_DIR="TTS-Story"
 
 run_as_root() {
@@ -45,9 +45,6 @@ echo "========================================"
 echo "TTS-Story Linux/macOS Install/Update"
 echo "========================================"
 echo
-
-# Fix git safe.directory warning
-git config --global --add safe.directory "*" 2>/dev/null || true
 
 # Check if already in the repository (running from within the project folder)
 if [ -d ".git" ] && [ -f "setup.sh" ]; then

@@ -108,9 +108,6 @@ else
     echo "Git is installed: $(git --version)"
 fi
 
-# Fix for git dubious ownership warning
-git config --global --add safe.directory "*" 2>/dev/null || true
-
 # Check and install python3-venv if not present
 echo
 echo "[3/10] Checking python3-venv installation..."

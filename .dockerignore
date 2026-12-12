@@ -67,3 +67,8 @@ engines/**
 !engines/omnivoice/requirements.txt
 dist
 build
+
+# Nested checkout in legacy Windows installations
+/fish-audio-source/
+**/.venv-rocm
+.local-source-revision

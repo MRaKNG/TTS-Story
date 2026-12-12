@@ -8485,8 +8485,12 @@ def _cleanup_qwen_voice_design_generation(*, force_cuda: bool = False) -> None:
 
 
 def _prepare_qwen_voice_design_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
-    instruct, language = _build_qwen_voice_design_instruction(payload)
     sample = (payload.get("text") or "").strip()
+    # Existing API clients may supply English preview text without a language.
+    # Keep the Russian casting default for the built-in sample and Cyrillic text.
+    cyrillic = re.search(r"[а-яё]", sample, re.IGNORECASE)
+    default_language = "Russian" if not sample or cyrillic else "English"
+    instruct, language = _build_qwen_voice_design_instruction(payload, default_language=default_language)
     if not sample and language.casefold() in {"russian", "auto"}:
         sample = QWEN_VOICE_DESIGN_PREVIEW_TEXT
     padding_language = language
@@ -15602,7 +15606,13 @@ def restart_system():
     active_engine_job = next((
         job for job in ENGINE_INSTALL_JOBS.values() if job.get("status") == "running"
     ), None)
-    if active_engine_job or current_job_ids or current_job_id:
+    with queue_lock:
+        editing_audio = any(
+            job.get("review_fx_active") or job.get("post_process_active")
+            or any(t.get("status") == "running" for t in (job.get("regen_tasks") or {}).values())
+            for job in jobs.values()
+        )
+    if active_engine_job or current_job_ids or current_job_id or editing_audio:
         return jsonify({
             "success": False,
             "error": "Wait for active audio and engine-management jobs to finish before restarting.",

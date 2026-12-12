@@ -1,5 +1,11 @@
 # TTS-Story
 
+**MRaKNG fork of [Xerophayze/TTS-Story](https://github.com/Xerophayze/TTS-Story)** · [Обзор изменений и проверка совместимости](docs/fork-review.ru.md)
+
+This fork adds [Fish Audio](docs/help/engines/fish-audio.md) with Free Only enabled by default, Russian book preparation, reusable casts, browser workspace recovery, [Qwen VoiceDesign on AMD ROCm](docs/help/engines/qwen3.md), and a resumable Library repair queue. Export a full book as [M4B or EPUB with synchronized narration](docs/help/library/audiobook-exports.md).
+
+Use a fresh directory for a new installation. Existing Git checkouts follow their configured remote. For Docker, [build locally](docs/docker.md#building-locally) to include the fork changes. The upstream prebuilt images and Pinokio listing follow the original project.
+
 Turn a manuscript into a multi-voice audiobook. Cast speakers, direct their delivery, repair individual lines, and export chapters or a complete book. Run synthesis on your own CPU or GPU, or connect to a self-hosted or cloud engine.
 
 [Install TTS-Story](#installation) · [Generate your first audio](docs/help/start-here/quick-start.md) · [Compare engines](docs/help/engines/overview.md) · [API Reference](docs/help/developers/api-reference.md)
@@ -89,7 +95,7 @@ In **Settings → Engine Settings**, install only the local engines you need or 
 
 ### Windows
 
-1. Right-click and save [install-update.bat](https://github.com/Xerophayze/TTS-Story/raw/main/install-update.bat).
+1. Right-click and save [install-update.bat](https://github.com/MRaKNG/TTS-Story/raw/main/install-update.bat).
 2. Run `install-update.bat` and allow setup to finish.
 3. Run `run.bat`.
 4. Open [http://localhost:5000](http://localhost:5000).
@@ -99,7 +105,7 @@ The Windows installer manages the required Python 3.11 core environment. When yo
 ### Linux and macOS
 
 ```bash
-git clone https://github.com/Xerophayze/TTS-Story.git
+git clone https://github.com/MRaKNG/TTS-Story.git
 cd TTS-Story
 chmod +x install-update.sh run.sh
 ./install-update.sh

@@ -120,3 +120,15 @@ def test_fish_capacity_is_bounded_and_independent_from_local_inference(monkeypat
     control = {"fish_workers": fish_review_workers(config)}
     assert [i for _, i, _ in reserve_regeneration_tasks(tasks, control)] == [0, 1, 4]
     assert reserve_regeneration_tasks(tasks, control) == []
+
+
+def test_restart_refuses_during_library_render(monkeypatch):
+    monkeypatch.setattr(module, "_engine_management_request_allowed", lambda **kw: True)
+    monkeypatch.setenv("TTS_STORY_RESTARTABLE", "1")
+    monkeypatch.setattr(module, "current_job_ids", set())
+    monkeypatch.setattr(module, "current_job_id", None)
+    monkeypatch.setattr(module, "ENGINE_INSTALL_JOBS", {})
+    monkeypatch.setattr(module, "jobs", {"job": {"regen_tasks": {"a": {"status": "running"}}}})
+    monkeypatch.setattr(module, "_exit_for_supervised_restart", lambda: None)
+    response = module.app.test_client().post("/api/system/restart")
+    assert response.status_code == 409

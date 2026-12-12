@@ -41,6 +41,7 @@ def test_local_config_is_always_rejected_from_repository_content():
     "config.json.backup", "config.json.20260910", "config-before-test.json.bak",
     "backups/config_snapshot.json.bak.20260910", "config.local.json.backup",
     "config.local.json.old", "config.local.json.orig", "config.local.json.syncbak",
+    "engines/qwen3/.venv-rocm/Scripts/python.exe", "fish-audio-source/config.json",
     "data/benchmarks/run/results.json", "data/breeze-q8-benchmark/design.wav",
     "engines/breeze_tts_2/runtime/model.py", "engines/breeze_tts_2/cpp-runtime/app.exe",
     "engines/breeze_tts_2/q8/model.gguf", "engines/breeze_tts_2/.license_accepted",

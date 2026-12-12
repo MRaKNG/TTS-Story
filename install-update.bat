@@ -13,7 +13,7 @@ if exist "%~dp0.local-source-revision" (
     exit /b 0
 )
 
-set "REPO_URL=https://github.com/Xerophayze/TTS-Story.git"
+set "REPO_URL=https://github.com/MRaKNG/TTS-Story.git"
 set "REPO_DIR=TTS-Story"
 set "GIT_INSTALLER=%TEMP%\git-installer.exe"
 
